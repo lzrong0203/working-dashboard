@@ -8,6 +8,7 @@ import tempfile
 import sys
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -39,6 +40,10 @@ class CollectorTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.cdir = self.tmp / "claude"
         write_registry(self.cdir, os.getpid())
+        for name, value in (("read_env", {"CLAUDE_CONFIG_DIR": str(self.cdir)}), ("process_start", ("t", 0.0))):
+            patcher = mock.patch(f"wd.collect.claude.{name}", return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.tpath = self.cdir / "projects" / "-work-demo-project" / f"{SID}.jsonl"
         self.tpath.parent.mkdir(parents=True)
         self.tpath.write_text(transcript_lines(
@@ -86,6 +91,161 @@ class CollectorTest(unittest.TestCase):
         os.replace(repl, self.tpath)
         st = tail.update()
         self.assertEqual(st.ai_title, "")  # stale title dropped
+
+
+class SharedRegistryTest(unittest.TestCase):
+    """Profiles reading one sessions/ registry (a symlink) must each report only
+    sessions that provably run with their own config dir."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.personal, self.work = self.tmp / ".claude", self.tmp / "claude-work"
+        write_registry(self.personal, os.getpid(), sessionId="s-personal", procStart="200")
+        write_registry(self.personal, os.getppid(), sessionId="s-work")  # startedAt=100 ms, no procStart
+        self.work.mkdir()
+        (self.work / "sessions").symlink_to(self.personal / "sessions")
+        # pid -> (environment, start identity, start time in epoch seconds)
+        self.procs = {os.getpid(): ({"HOME": str(self.tmp)}, "200", 0.0),  # default dir = $HOME/.claude
+                      os.getppid(): ({"CLAUDE_CONFIG_DIR": str(self.work), "HOME": "/elsewhere"}, "7", 0.0)}
+        for name, fn in (("read_env", lambda pid: self.procs[pid][0] if pid in self.procs else None),
+                         ("process_start", lambda pid: self.procs[pid][1:] if pid in self.procs else None)):
+            patcher = mock.patch(f"wd.collect.claude.{name}", side_effect=fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ids(self, cdir, label, col=None):
+        col = col or ClaudeCollector(cdir, "laptop", label, label)
+        return sorted(s.session_id for s in col.collect())
+
+    def test_each_profile_reports_only_its_own_sessions(self):
+        self.assertEqual(self.ids(self.personal, "personal"), ["s-personal"])
+        self.assertEqual(self.ids(self.work, "work"), ["s-work"])
+
+    def test_unreadable_owner_is_never_guessed(self):
+        self.procs = {}
+        self.assertEqual(self.ids(self.personal, "personal"), [])
+        self.assertEqual(self.ids(self.work, "work"), [])
+
+    def test_relative_config_dir_counts_as_unknown(self):
+        self.procs[os.getppid()] = ({"CLAUDE_CONFIG_DIR": "claude-work", "HOME": str(self.tmp)}, "7", 0.0)
+        self.assertEqual(self.ids(self.work, "work"), [])
+        self.assertEqual(self.ids(self.personal, "personal"), ["s-personal"])
+
+    def test_reused_pid_drops_the_stale_entry(self):
+        self.procs[os.getpid()] = ({"HOME": str(self.tmp)}, "999", 0.0)  # procStart says 200
+        self.assertEqual(self.ids(self.personal, "personal"), [])
+
+    def test_pid_reused_between_polls(self):
+        col = ClaudeCollector(self.personal, "laptop", "personal", "personal")
+        self.assertEqual(self.ids(None, None, col), ["s-personal"])
+        self.procs[os.getpid()] = ({"HOME": str(self.tmp)}, "999", 0.0)
+        self.assertEqual(self.ids(None, None, col), [])
+
+    def test_without_procstart_a_process_younger_than_its_entry_is_stale(self):
+        self.procs[os.getppid()] = ({"CLAUDE_CONFIG_DIR": str(self.work)}, "7", 3600.0)  # entry registered at 0.1 s
+        self.assertEqual(self.ids(self.work, "work"), [])
+
+    def test_same_dir_spelled_differently(self):
+        alias = self.tmp / "work-alias"
+        alias.symlink_to(self.work)
+        self.procs[os.getppid()] = ({"CLAUDE_CONFIG_DIR": str(alias)}, "7", 0.0)
+        self.assertEqual(self.ids(self.work, "work"), ["s-work"])
+        upper = self.work.parent / self.work.name.upper()
+        if upper.exists():  # case-insensitive volume (macOS default)
+            self.procs[os.getppid()] = ({"CLAUDE_CONFIG_DIR": str(upper)}, "7", 0.0)
+            self.assertEqual(self.ids(self.work, "work"), ["s-work"])
+
+    def test_agent_sends_each_session_to_its_own_profile(self):
+        from wd import agent
+
+        f = self.tmp / "c.toml"
+        f.write_text(f'host = "laptop"\n[[profiles]]\nlabel = "personal"\nconfig_dir = "{self.personal}"\nrealm = "personal"\n'
+                     f'[[profiles]]\nlabel = "work"\nconfig_dir = "{self.work}"\nrealm = "work"\n')
+        envs = agent.build_envelopes(cfgmod.load(f), {})
+        got = {e["profile"]: [s["session_id"] for s in e["sessions"]] for e in envs}
+        self.assertEqual(got, {"personal": ["s-personal"], "work": ["s-work"]})
+
+
+class OwnerRulesTest(unittest.TestCase):
+    def test_owner_dir(self):
+        from wd.collect.claude import owner_dir
+
+        self.assertEqual(owner_dir({"CLAUDE_CONFIG_DIR": "/a/b", "HOME": "/h"}), Path("/a/b"))
+        self.assertEqual(owner_dir({"HOME": "/h"}), Path("/h/.claude"))
+        self.assertIsNone(owner_dir({"CLAUDE_CONFIG_DIR": "~/.claude-x", "HOME": "/h"}))
+        self.assertIsNone(owner_dir({"CLAUDE_CONFIG_DIR": "rel"}))
+        self.assertIsNone(owner_dir({}))
+
+    def test_matches_entry(self):
+        from wd.collect.claude import matches_entry
+
+        self.assertTrue(matches_entry("28604", 0.0, {"procStart": "28604"}))
+        self.assertFalse(matches_entry("28605", 0.0, {"procStart": "28604"}))
+        t = 1796090640  # Tue Dec  1 02:04:00 2026 UTC
+        self.assertTrue(matches_entry(t, t, {"procStart": "Tue Dec  1 02:04:00 2026"}))
+        self.assertFalse(matches_entry(t + 3600, t + 3600, {"procStart": "Tue Dec  1 02:04:00 2026"}))
+        self.assertTrue(matches_entry(t, t, {"startedAt": (t + 1) * 1000}))  # no procStart: born before its entry
+        self.assertFalse(matches_entry(t, t, {"startedAt": (t - 60) * 1000}))
+        self.assertFalse(matches_entry(t, t, {}))  # nothing to check against
+        self.assertFalse(matches_entry(t + 3, t + 3, {"startedAt": t * 1000}))  # born 3 s after its entry
+
+    def test_owner_dir_is_nfc(self):
+        from wd.collect.claude import owner_dir
+
+        self.assertEqual(str(owner_dir({"CLAUDE_CONFIG_DIR": "/h/.claude-cafe\u0301"})), "/h/.claude-caf\u00e9")
+
+    def test_parse_procargs(self):
+        from wd.collect.claude import parse_procargs
+
+        def buf(argc, *parts):
+            return argc.to_bytes(4, sys.byteorder) + b"/usr/bin/claude\0\0\0" + b"\0".join(parts) + b"\0\0"
+
+        env = [b"HOME=/h", b"CLAUDE_CONFIG_DIR=/h/.claude-work"]
+        self.assertEqual(parse_procargs(buf(2, b"claude", b"--resume", *env)), env)
+        self.assertEqual(parse_procargs(buf(3, b"claude", b"", b"CLAUDE_CONFIG_DIR=/fake", *env)), env)  # empty arg
+        # title rewritten to "claude": the old argv area ("claude --resume abc") is NULs after it
+        self.assertEqual(parse_procargs(buf(3, b"claude" + b"\0" * 13, *env)), env)
+        self.assertIsNone(parse_procargs(buf(1, b"sleep")))  # environment hidden
+        self.assertIsNone(parse_procargs(buf(3, b"claude" + b"\0" * 13, b"not env", *env)))
+
+
+@unittest.skipUnless(sys.platform == "darwin" or os.path.isdir("/proc/self"), "reads another process's environment")
+class ReadProcessTest(unittest.TestCase):
+    def spawn(self, *args, **env):
+        import subprocess
+
+        base = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+        # not `sleep`: macOS hides the environment of its own system binaries
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *args], env={**base, **env})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        time.sleep(0.3)
+        return p.pid
+
+    def test_reads_environment_with_boundaries_kept(self):
+        from wd.collect.claude import owner_dir, process_start, read_env
+
+        odd = Path(tempfile.mkdtemp()) / "with space" / ".claude-x"
+        self.assertEqual(owner_dir(read_env(self.spawn(CLAUDE_CONFIG_DIR=str(odd)))), odd)
+        # an argument that only mentions the variable is not the environment
+        self.assertEqual(owner_dir(read_env(self.spawn("CLAUDE_CONFIG_DIR=/fake", HOME="/tmp/h"))), Path("/tmp/h/.claude"))
+        self.assertIsNone(read_env(999_999_9))
+        self.assertIsNone(process_start(999_999_9))
+        _, began = process_start(os.getpid())
+        self.assertLess(abs(began - time.time()), 3600 * 24)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS records procStart as `ps -o lstart` in UTC")
+    def test_start_matches_what_claude_records(self):
+        import subprocess
+
+        from wd.collect.claude import matches_entry, process_start
+
+        pid = self.spawn()
+        lstart = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], env={**os.environ, "TZ": "UTC"},
+                                capture_output=True, text=True).stdout
+        start, began = process_start(pid)
+        self.assertTrue(matches_entry(start, began, {"procStart": lstart}))
+        self.assertFalse(matches_entry(start + 120, began, {"procStart": lstart}))
 
 
 class SnapshotTest(unittest.TestCase):

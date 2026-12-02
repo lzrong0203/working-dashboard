@@ -30,6 +30,13 @@ browser merges the two realms at view time.
 
 1. **Collect** (`wd/collect/claude.py`), every `interval_s` (default 10 s):
    - read `<profile>/sessions/*.json` and drop entries whose pid is dead;
+   - keep only entries whose process provably runs with this profile's config
+     dir: its `CLAUDE_CONFIG_DIR`, or `$HOME/.claude` when unset, read from the
+     process's own environment (`/proc` on Linux, `KERN_PROCARGS2` on macOS).
+     Profiles may share one registry through a symlinked `sessions/`, which is
+     what lets sessions on different accounts message each other. An entry whose
+     owner can't be read, or whose pid now belongs to a process started at
+     another time than the entry records, is dropped rather than guessed;
    - for each live session, read new bytes appended to its transcript and keep
      only the newest `ai-title`, `last-prompt`, `away_summary` and `gitBranch`.
      The first read looks at the last 4 MB; later reads parse only what was
@@ -299,7 +306,9 @@ never writes it.
   marked notified only after ntfy accepted the push.
 - **Realms can't leak.** A hub checks that every session in a snapshot carries
   the snapshot's realm, host and profile. An unmapped `CLAUDE_CONFIG_DIR` is an
-  error, never a guess.
+  error, never a guess. A session belongs to the profile its process was started
+  with, even when several profiles share one `sessions/` registry; a profile that
+  isn't in the config isn't reported at all.
 
 ## Roadmap
 
