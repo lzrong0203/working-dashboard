@@ -175,9 +175,16 @@ struct Session: Decodable, Identifiable, Hashable {
         return awaySummaryAt >= lastReplyAt ? awaySummary : lastReply
     }
 
+    /// At its prompt, so typed text is a new message: idle, or idle with a
+    /// background command still running (Claude Code's "shell", which wd shows as busy).
+    var acceptsInput: Bool { status == "idle" || (status == "busy" && statusDetail == "shell") }
+    /// Claude itself is working on a turn (not just a background command).
+    var isWorking: Bool { status == "busy" && statusDetail != "shell" }
+
     var statusText: String {
         switch status {
         case "waiting": return statusDetail.isEmpty ? "等你回覆" : "等你：\(statusDetail)"
+        case "busy" where statusDetail == "shell": return "閒置（背景指令還在跑）"
         case "busy": return "工作中"
         case "idle": return "閒置"
         default: return status

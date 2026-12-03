@@ -341,6 +341,11 @@ class TermTypeTest(unittest.TestCase):
                             tty=lambda pid: "ttys009")
         self.assertEqual(code, RETRY)
 
+    def test_prompt_with_a_background_command_takes_input(self):
+        from wd.termtype import OK
+        self.status(status="shell")
+        self.assertEqual(self.run_type()[0], OK)
+
     def test_busy_or_waiting_is_retry_later(self):
         from wd.termtype import RETRY
         for st in ("busy", "waiting"):

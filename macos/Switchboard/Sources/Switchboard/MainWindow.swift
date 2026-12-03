@@ -288,12 +288,33 @@ struct Placeholder: View {
 @MainActor final class TerminalOutbox: ObservableObject {
     enum Route { case local(ProfileInfo), remote(HubRoute) }
     struct Note { let text: String; let ok: Bool }
-    struct Queued { var text: String; let pid: Int; let host: String; let profile: String }
+    struct Queued: Codable { var text: String; let pid: Int; let host: String; let profile: String }
     static let shared = TerminalOutbox()
     var router: (Session) -> Route? = { _ in nil }
-    @Published var drafts: [String: String] = [:]
-    @Published private(set) var queued: [String: Queued] = [:]
-    @Published private(set) var unsent: [String: String] = [:]
+    // kept across restarts (a queued message waits for its process, which outlives the app)
+    @Published var drafts: [String: String] = [:] { didSet { save() } }
+    @Published private(set) var queued: [String: Queued] = [:] { didSet { save() } }
+    @Published private(set) var unsent: [String: String] = [:] { didSet { save() } }
+
+    private struct Saved: Codable { var drafts: [String: String]; var queued: [String: Queued]; var unsent: [String: String] }
+    private static let savedKey = "terminalOutbox"
+    private var loading = false
+
+    init() {
+        guard !Launch.demo, let data = UserDefaults.standard.data(forKey: Self.savedKey),
+              let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return }
+        loading = true
+        drafts = saved.drafts
+        queued = saved.queued
+        unsent = saved.unsent
+        loading = false
+    }
+
+    private func save() {
+        guard !loading, !Launch.demo,
+              let data = try? JSONEncoder().encode(Saved(drafts: drafts, queued: queued, unsent: unsent)) else { return }
+        UserDefaults.standard.set(data, forKey: Self.savedKey)
+    }
     @Published private(set) var sending: Set<String> = []
     @Published var notes: [String: Note] = [:]
 
@@ -302,7 +323,7 @@ struct Placeholder: View {
         let key = s.outboxKey
         drafts[key] = nil
         notes[key] = nil
-        if s.status == "idle" && queued[key] == nil && !sending.contains(key) {
+        if s.acceptsInput && queued[key] == nil && !sending.contains(key) {
             deliver(text, to: s)
         } else if var q = queued[key], q.pid == s.pid {
             q.text += "\n" + text
@@ -348,7 +369,7 @@ struct Placeholder: View {
                 keepUnsent(key, q.text, why: "它重新開過（換了一個行程），排隊的訊息沒有送出。")
                 continue
             }
-            guard s.status == "idle" else { continue }
+            guard s.acceptsInput else { continue }
             queued[key] = nil
             deliver(q.text, to: s)
         }
@@ -429,7 +450,7 @@ struct SessionComposer: View {
     }
     private var target: String { session.host.isEmpty || session.host == store.state?.host ? "它的終端機分頁" : "\(session.host) 上它的 tmux 窗格" }
     private var hint: String {
-        if session.status == "idle" { return "打字送進\(target)…（↩ 送出，⇧↩ 換行）" }
+        if session.acceptsInput { return "打字送進\(target)…（↩ 送出，⇧↩ 換行）" }
         return session.isWaiting ? "它在等你批准；現在送出會排隊，處理完、它停下來就送"
             : "它正在工作；現在送出會排隊，它停下來就送"
     }
@@ -450,9 +471,9 @@ struct SessionComposer: View {
                     .foregroundStyle(canSend ? realmColor(session.realm) : Color.secondary.opacity(0.4))
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(!canSend)
-                    .help(session.status == "idle" ? "送到\(target)（↩ 或 ⌘↩）"
+                    .help(session.acceptsInput ? "送到\(target)（↩ 或 ⌘↩）"
                           : "排隊：它停下來才打進去（工作中按下的 Enter 可能會落在權限選單上）")
-                    .accessibilityLabel(session.status == "idle" ? "送出" : "排隊，等它停下來再送")
+                    .accessibilityLabel(session.acceptsInput ? "送出" : "排隊，等它停下來再送")
             }
             if let n = outbox.notes[key] {
                 Label(n.text, systemImage: n.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -483,7 +504,7 @@ struct ExternalSessionView: View {
             ConversationHeader(title: session.title, realm: session.realm, profile: session.profile, cwd: session.cwd,
                                status: session.status, statusText: session.statusText) { EmptyView() }
             Divider()
-            MessageList(items: items, working: session.status == "busy", memoryKey: session.conversation)
+            MessageList(items: items, working: session.isWorking, memoryKey: session.conversation)
             actionBar
         }
         .task(id: store.lastUpdate) { await reload() }

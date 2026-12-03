@@ -127,7 +127,7 @@ def _ready(config_dirs, pid, session_id, is_foreground) -> tuple[int, str, dict 
         return RETRY, "它正在等你回覆權限或問題。", None
     if status == "busy":
         return RETRY, "它正在工作。", None
-    if status != "idle":
+    if status not in ("idle", "shell"):  # "shell": at its prompt, a background command still running
         return REFUSED, f"它現在不在等輸入（{status or '狀態不明'}），沒有送出。", None
     if not str(st.get("tmux") or ""):
         return REFUSED, "它不在 tmux 裡；其他機器上只能對 tmux 裡的 session 打字。", None

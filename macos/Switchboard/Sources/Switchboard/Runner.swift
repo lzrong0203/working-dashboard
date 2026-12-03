@@ -379,7 +379,7 @@ enum Runner {
               let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               info["sessionId"] as? String == sessionId else { return TerminalSendError("這個 session 已經結束或換了，沒有送出。") }
         switch info["status"] as? String ?? "" {
-        case "idle": break
+        case "idle", "shell": break  // at its prompt ("shell": a background command is still running)
         case "waiting": return TerminalSendError("它正在等你回覆權限或問題。", retryLater: true)
         case "busy": return TerminalSendError("它正在工作。", retryLater: true)
         case let other: return TerminalSendError("它現在不在等輸入（\(other)），這則沒有送出。")
