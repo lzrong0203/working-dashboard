@@ -45,6 +45,8 @@ final class ChatSession: ObservableObject, Identifiable {
     @Published private(set) var lastActivity = Date()
     /// per-conversation composer draft (kept when you switch away)
     @Published var draft = ""
+    /// sent while Claude was busy: goes out as soon as this turn is over
+    @Published var queued: String?
     /// a turn finished while you weren't looking at this conversation
     @Published var unread = false
     var isSelected: () -> Bool = { false }
@@ -117,17 +119,20 @@ final class ChatSession: ObservableObject, Identifiable {
         }
     }
 
-    func send(_ text: String) {
+    /// false when it couldn't be written (the conversation has ended).
+    @discardableResult
+    func send(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
+        guard !t.isEmpty else { return false }
         if proc == nil { start(resume: sessionId) }
         guard proc != nil, write(["type": "user", "message": ["role": "user", "content": t]]) else {
             if case .ended = phase {} else { setPhase(.ended("送不出去：claude 沒有在執行")) }
-            return
+            return false
         }
         seq += 1
         items.append(ChatItem(id: "local-\(seq)", kind: .user, text: t))
         setPhase(.working)
+        return true
     }
 
     /// Answers the pending permission request. `always` also applies Claude
@@ -301,5 +306,32 @@ final class ChatSession: ObservableObject, Identifiable {
         guard phase != p else { return }
         phase = p
         onPhaseChange(self)
+        if p == .idle, let q = queued {
+            queued = nil
+            if !send(q) { keepUnsent(q) }
+        } else if case .ended = p, let q = queued {
+            queued = nil
+            keepUnsent(q)
+        }
+    }
+
+    /// Never lose a queued message: it goes back into the box (the conversation
+    /// has ended, so the box is hidden until you reconnect, which carries it over).
+    private func keepUnsent(_ q: String) {
+        draft = draft.isEmpty ? q : q + "\n" + draft
+    }
+
+    /// Sends now, or queues for the end of the turn while Claude is busy
+    /// (several queued messages go out together, like Claude Code's own queue).
+    func sendOrQueue(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        if phase == .idle || phase == .starting {
+            send(t)
+        } else if case .ended = phase {
+            send(t)  // restarts the conversation
+        } else {
+            queued = queued.map { $0 + "\n" + t } ?? t
+        }
     }
 }

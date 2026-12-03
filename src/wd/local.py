@@ -107,6 +107,10 @@ def local_state(cfg: cfgmod.Config, collectors: dict[str, ClaudeCollector] | Non
         "browser": cfg.view.browser,
         "browser_profiles": dict(cfg.view.browser_profiles),
         "realm_labels": dict(cfg.view.browser_labels),
+        # how to reach each realm's hub machine (ssh targets in order, and its wd):
+        # Switchboard types into sessions there with `wd type`
+        "hubs": {name: {"targets": [t for t in r.hub if t != "local"], "cmd": r.hub_cmd}
+                 for name, r in cfg.realms.items() if any(t != "local" for t in r.hub)},
         "sessions": sessions,
     }
 

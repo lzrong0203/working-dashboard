@@ -18,8 +18,8 @@ STATUS_ALIASES = {"shell": "busy"}
 
 TITLE_MAX = 120
 SUMMARY_MAX = 600
-PROMPT_MAX = 600
-REPLY_MAX = 1200
+PROMPT_MAX = 1200
+REPLY_MAX = 3000
 DETAIL_MAX = 60
 
 # Fields dropped when a realm is configured with send = "minimal".
@@ -78,12 +78,25 @@ def _clip(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _clip_lines(s: str, n: int) -> str:
+    """Like _clip, but keeps line breaks: prompts, replies and recaps are
+    multi-line (lists, tables, headings) and read badly as one run-on line.
+    Trailing spaces and repeated blank lines are dropped."""
+    out: list[str] = []
+    for line in (s or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = line.rstrip()
+        if line or (out and out[-1]):
+            out.append(line)
+    s = "\n".join(out).strip()
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
 def redact(snap: SessionSnap, send: str = "full") -> SessionSnap:
     """Apply length limits always, and drop content fields for minimal realms."""
     snap.ai_title = _clip(snap.ai_title, TITLE_MAX)
-    snap.away_summary = _clip(snap.away_summary, SUMMARY_MAX)
-    snap.last_prompt = _clip(snap.last_prompt, PROMPT_MAX)
-    snap.last_reply = _clip(snap.last_reply, REPLY_MAX)
+    snap.away_summary = _clip_lines(snap.away_summary, SUMMARY_MAX)
+    snap.last_prompt = _clip_lines(snap.last_prompt, PROMPT_MAX)
+    snap.last_reply = _clip_lines(snap.last_reply, REPLY_MAX)
     snap.status_detail = _clip(snap.status_detail, DETAIL_MAX)
     snap.activity = snap.activity if snap.activity in ("edit", "read", "run", "delegate", "plan", "tool") else ""
     if snap.status in STATUS_ALIASES:

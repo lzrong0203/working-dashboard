@@ -8,9 +8,11 @@ struct LocalState: Decodable {
     var browser: String
     var browserProfiles: [String: String]
     var realmLabels: [String: String]
+    /// realm -> how to reach its hub machine (ssh targets, its wd): for typing into sessions there
+    var hubs: [String: HubRoute] = [:]
     var sessions: [Session]
 
-    enum CodingKeys: String, CodingKey { case host, profiles, views, browser, browserProfiles, realmLabels, sessions }
+    enum CodingKeys: String, CodingKey { case host, profiles, views, browser, browserProfiles, realmLabels, hubs, sessions }
 
     init(host: String, profiles: [ProfileInfo], views: [String: Int], browser: String = "Google Chrome",
          browserProfiles: [String: String] = [:], realmLabels: [String: String], sessions: [Session]) {
@@ -31,6 +33,7 @@ struct LocalState: Decodable {
         browser = try c.decodeIfPresent(String.self, forKey: .browser) ?? "Google Chrome"
         browserProfiles = try c.decodeIfPresent([String: String].self, forKey: .browserProfiles) ?? [:]
         realmLabels = try c.decodeIfPresent([String: String].self, forKey: .realmLabels) ?? [:]
+        hubs = (try? c.decodeIfPresent([String: HubRoute].self, forKey: .hubs)) ?? [:]
         sessions = try c.decodeIfPresent([Session].self, forKey: .sessions) ?? []
     }
 
@@ -44,6 +47,11 @@ struct LocalState: Decodable {
         for p in profiles where !seen.contains(p.realm) { seen.append(p.realm) }
         return seen
     }
+}
+
+struct HubRoute: Decodable, Hashable {
+    var targets: [String]
+    var cmd: String
 }
 
 struct ProfileInfo: Decodable, Identifiable, Hashable {
@@ -80,11 +88,13 @@ struct Session: Decodable, Identifiable, Hashable {
     var sourceAgeS: Double = 0
     /// local transcript file (only for this machine's sessions)
     var transcript: String = ""
+    /// tmux pane it runs in ("session:@window.%pane"), if any
+    var tmux: String = ""
     var id: String { key }
 
     enum CodingKeys: String, CodingKey {
         case key, host, profile, realm, pid, sessionId, name, kind, status, statusDetail, statusSince, cwd,
-             bridgeSessionId, aiTitle, awaySummary, awaySummaryAt, lastReply, lastReplyAt, lastPrompt, transcript, sourceAgeS
+             bridgeSessionId, aiTitle, awaySummary, awaySummaryAt, lastReply, lastReplyAt, lastPrompt, transcript, sourceAgeS, tmux
     }
 
     init(profile: String, realm: String, sessionId: String, name: String, kind: String = "interactive",
@@ -117,6 +127,7 @@ struct Session: Decodable, Identifiable, Hashable {
         host = try s(.host)
         lastPrompt = try s(.lastPrompt)
         transcript = try s(.transcript)
+        tmux = try s(.tmux)
         sourceAgeS = (try? c.decodeIfPresent(Double.self, forKey: .sourceAgeS)) ?? 0
         profile = try s(.profile)
         realm = try s(.realm)
@@ -138,6 +149,9 @@ struct Session: Decodable, Identifiable, Hashable {
 
     /// Stable identity across stop/resume (the pid changes, the conversation doesn't).
     var conversation: String { "\(profile)|\(sessionId)" }
+    /// Where typed text goes: the conversation on this machine (a transcript can be
+    /// resumed on two machines; their drafts and queues must stay apart).
+    var outboxKey: String { "\(host)|\(conversation)" }
     var isBackground: Bool { kind == "bg" || kind == "background" }
     var isWaiting: Bool { status == "waiting" }
     var folderName: String { (cwd as NSString).lastPathComponent }

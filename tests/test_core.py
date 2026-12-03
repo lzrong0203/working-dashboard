@@ -260,6 +260,136 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual((m.cwd, m.ai_title, m.away_summary, m.last_prompt, m.bridge_session_id), ("", "", "", "", ""))
 
 
+    def test_long_reply_is_clipped_once_with_a_mark(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.jsonl"
+            p.write_text(json.dumps({"type": "assistant", "timestamp": "2026-11-15T10:05:00Z",
+                                     "message": {"content": [{"type": "text", "text": "y" * 5000}]}}) + "\n")
+            st = TranscriptTail(p).update()
+        snap = redact(SessionSnap("r", "h", "p", 1, "x", last_reply=st.last_reply), "full")
+        self.assertEqual(len(snap.last_reply), 3000)
+        self.assertTrue(snap.last_reply.endswith("…"))
+
+    def test_multiline_fields_keep_line_breaks(self):
+        reply = "## 結果\n\n\n- 一  \n- 二\r\n| a | b |\n" + "x" * 4000
+        s = redact(SessionSnap(realm="r", host="h", profile="p", pid=1, session_id="x", last_reply=reply, last_prompt="a\nb",
+                               ai_title="t\nu"), "full")
+        self.assertTrue(s.last_reply.startswith("## 結果\n\n- 一\n- 二\n| a | b |\n"))
+        self.assertLessEqual(len(s.last_reply), 3000)
+        self.assertTrue(s.last_reply.endswith("…"))
+        self.assertEqual(s.last_prompt, "a\nb")
+        self.assertEqual(s.ai_title, "t u")  # titles stay one line
+
+
+class HubServerTest(unittest.TestCase):
+    def test_listen_backlog_absorbs_bursts(self):
+        from wd.hub.server import BoundedHTTPServer
+        self.assertGreaterEqual(BoundedHTTPServer.request_queue_size, 64)
+
+
+class TermTypeTest(unittest.TestCase):
+    """wd type: the far end of Switchboard's send-to-another-machine."""
+
+    def setUp(self):
+        from wd import termtype
+
+        self.dir = Path(tempfile.mkdtemp())
+        (self.dir / "sessions").mkdir()
+        self.log = self.dir / "tmux.log"
+        self.tmux = self.dir / "tmux"
+        self.on_load = self.dir / "on_load.sh"
+        self.on_load.write_text("")
+        # a fake tmux: records each call (and what load-buffer read), answers pane_tty
+        self.tmux.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {self.log}\n'
+            f'case "$1" in load-buffer) cat >> {self.log}; sh {self.on_load};; display-message) echo "%7 /dev/ttys009";; esac\n'
+            "exit 0\n")
+        self.tmux.chmod(0o755)
+        p = mock.patch.object(termtype, "_same_process", lambda pid, entry: self.same)
+        p.start()
+        self.addCleanup(p.stop)
+        self.same = True
+
+    def status(self, **kw):
+        d = {"pid": 42, "sessionId": "s1", "status": "idle", "tmux": "main:@1.%7", **kw}
+        (self.dir / "sessions" / "42.json").write_text(json.dumps(d))
+
+    def run_type(self, text="hi", fg=True, tty="ttys009"):
+        from wd.termtype import type_into
+        return type_into([self.dir], 42, "s1", text, tmux=str(self.tmux), is_foreground=lambda pid: fg, tty=lambda pid: tty)
+
+    def test_types_into_the_pane_as_one_paste(self):
+        from wd.termtype import OK
+        self.status()
+        code, _ = self.run_type("第一行\n第二行\x1b[201~")
+        self.assertEqual(code, OK)
+        log = self.log.read_text()
+        self.assertIn("第一行\n第二行[201~", log)  # ESC dropped: the paste can't be ended early
+        # paste and Enter in a single tmux command, into the session's own pane
+        self.assertRegex(log, r"paste-buffer -p -r -d -b wd-type-[0-9a-f]{8} -t %7 ; send-keys -t %7 Enter")
+
+    def test_newest_entry_wins_over_a_stale_copy(self):
+        from wd.termtype import RETRY
+        other = self.dir / "copy"
+        (other / "sessions").mkdir(parents=True)
+        (other / "sessions" / "42.json").write_text(json.dumps(
+            {"pid": 42, "sessionId": "s1", "status": "idle", "tmux": "main:@1.%7", "statusUpdatedAt": 1}))
+        self.status(status="waiting", statusUpdatedAt=2)
+        from wd.termtype import type_into
+        code, _ = type_into([other, self.dir], 42, "s1", "hi", tmux=str(self.tmux), is_foreground=lambda pid: True,
+                            tty=lambda pid: "ttys009")
+        self.assertEqual(code, RETRY)
+
+    def test_busy_or_waiting_is_retry_later(self):
+        from wd.termtype import RETRY
+        for st in ("busy", "waiting"):
+            self.status(status=st)
+            self.assertEqual(self.run_type()[0], RETRY)
+        self.assertFalse(self.log.exists())
+
+    def test_rechecks_after_staging(self):
+        from wd.termtype import RETRY
+        self.status()
+        # it starts working while the text is being staged
+        self.on_load.write_text(f"""cat > {self.dir}/sessions/42.json <<'J'
+{{"pid": 42, "sessionId": "s1", "status": "busy", "tmux": "main:@1.%7"}}
+J
+""")
+        self.assertEqual(self.run_type()[0], RETRY)
+        log = self.log.read_text()
+        self.assertIn("delete-buffer", log)
+        self.assertNotIn("paste-buffer", log)
+
+    def test_refusals(self):
+        from wd.termtype import REFUSED
+        self.status(sessionId="other")
+        self.assertEqual(self.run_type()[0], REFUSED)  # pid now belongs to another session
+        self.status()
+        self.same = False
+        self.assertEqual(self.run_type()[0], REFUSED)  # same entry, but the process was replaced
+        self.same = True
+        self.status(tmux="")
+        self.assertEqual(self.run_type()[0], REFUSED)  # not in tmux
+        self.status()
+        self.assertEqual(self.run_type(fg=False)[0], REFUSED)  # suspended: the shell has the terminal
+        self.assertEqual(self.run_type("  \n ")[0], REFUSED)
+        self.assertFalse("paste-buffer" in (self.log.read_text() if self.log.exists() else ""))
+        self.assertEqual(self.run_type(tty="ttys001")[0], REFUSED)  # the pane is some other terminal
+        self.assertNotIn("paste-buffer", self.log.read_text())
+
+    def test_hubs_in_local_state(self):
+        from wd.local import local_state
+        f = self.dir / "c.toml"
+        (self.dir / "prof").mkdir()
+        f.write_text(f'host = "lap"\nhome = "{self.dir}"\n'
+                     f'[[profiles]]\nlabel = "p"\nconfig_dir = "{self.dir}/prof"\nrealm = "personal"\n'  # no real profiles read
+                     f'[realms.work]\nhub = ["mini_remote", "mini"]\nhub_cmd = "~/bin/wd"\n'
+                     f'[realms.personal]\nhub = ["local"]\n')
+        hubs = local_state(cfgmod.load(f), {})["hubs"]
+        self.assertEqual(hubs, {"work": {"targets": ["mini_remote", "mini"], "cmd": "~/bin/wd"}})  # a local hub needs no route
+
+
 class ItemsTest(unittest.TestCase):
     def setUp(self):
         self.store = ItemStore(Path(tempfile.mkdtemp()), autocommit=False)
@@ -684,7 +814,7 @@ class RecapTest(unittest.TestCase):
             self.assertGreater(st.last_reply_at, 0)
         snap = redact(SessionSnap("r", "h", "p", 1, SID, status="shell", last_reply="x" * 3000))
         self.assertEqual((snap.status, snap.status_detail), ("busy", "shell"))
-        self.assertLessEqual(len(snap.last_reply), 1200)
+        self.assertLessEqual(len(snap.last_reply), 3000)
         self.assertEqual(redact(SessionSnap("r", "h", "p", 1, SID, last_reply="secret"), "minimal").last_reply, "")
 
     def test_title_age(self):

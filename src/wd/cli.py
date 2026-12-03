@@ -90,7 +90,7 @@ def cmd_status(cfg, args) -> int:
         for s in st["sessions"]:
             if s["status"] == "gone" and not args.all:
                 continue
-            what = s.get("ai_title") or s.get("last_prompt") or ""
+            what = " ".join((s.get("ai_title") or s.get("last_prompt") or "").split())  # one line per session
             mark = "!" if s["attention"]["level"] >= 3 else " "
             print(f" {mark} {s['status']:8} {_ago(s.get('status_since') or now, now):>4}  {s['host']}/{s['profile']:9} {s.get('name','')[:24]:24} {what[:60]}")
     return 0
@@ -123,6 +123,9 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--json", action="store_true", help="JSON with profiles, trusted folders and sessions")
     ls.add_argument("--watch", action="store_true", help="keep running: a JSON line per change (implies --json); exits when stdin closes")
     ls.add_argument("--interval", type=float, default=5.0, help="seconds between reads with --watch (default 5)")
+    ty = sub.add_parser("type", help="type stdin into this machine's idle tmux session, as if typed there (used by Switchboard over ssh)")
+    ty.add_argument("--pid", type=int, required=True)
+    ty.add_argument("--session", required=True, help="the session id that pid must still belong to")
 
     px = sub.add_parser("pixel", help="optional pixel-agents office for all realms").add_subparsers(dest="sub", required=True)
     pxs = px.add_parser("setup", help="write a one-room-per-machine layout and a launchd job for pixel-agents")
@@ -258,6 +261,12 @@ def dispatch(cfg: cfgmod.Config, args) -> int:
             for s in state["sessions"]:
                 print(f"{s['status']:8} {s['profile']:10} {s['kind']:12} {s.get('name', '')[:28]:28} {s.get('cwd', '')}")
         return 0
+    if args.cmd == "type":
+        from wd.termtype import type_into
+
+        code, msg = type_into([p.config_dir for p in cfg.profiles], args.pid, args.session, sys.stdin.read())
+        print(msg)
+        return code
     if args.cmd == "opener":
         from wd import opener
 

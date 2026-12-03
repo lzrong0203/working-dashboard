@@ -44,6 +44,11 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer with a hard cap on concurrent connections/threads."""
 
     daemon_threads = True
+    # listen() backlog. The default of 5 overflowed whenever a few connections
+    # arrived at once (a board page load, a feed reconnect, an app polling):
+    # on macOS the overflowing loopback connects from sshd's forward then hung
+    # until the client gave up, which looked like a flaky tunnel.
+    request_queue_size = 128
 
     def __init__(self, *a, max_connections: int = MAX_CONNECTIONS, **kw):
         self._slots = threading.BoundedSemaphore(max_connections)

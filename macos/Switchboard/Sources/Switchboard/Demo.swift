@@ -87,7 +87,21 @@ enum Demo {
             ChatItem(id: "x5", kind: .toolResult, text: "ok", tool: "x4"),
             ChatItem(id: "x6", kind: .toolUse, text: "Run the test suite", tool: "Bash", detail: "{\"command\":\"npm test\"}"),
             ChatItem(id: "x7", kind: .toolResult, text: "43 passing (3s)", tool: "x6"),
-            ChatItem(id: "x8", kind: .assistant, text: "按鈕的 `onSubmit` 少了 `preventDefault()`，表單送出後整頁重新載入，所以看起來沒反應。改好了，測試 **43 個全過**。要不要順便發版？"),
+            ChatItem(id: "x8", kind: .assistant, text: """
+            ## 修好了
+
+            按鈕的 `onSubmit` 少了 `preventDefault()`，表單送出後整頁重新載入，所以看起來沒反應。
+
+            - 改了 `src/login.tsx` 一行
+            - 測試 **43 個全過**
+
+            | 檢查 | 結果 |
+            |---|---|
+            | 單元測試 | 43 / 43 |
+            | 手動登入 | 正常 |
+
+            要不要順便發版？
+            """),
         ]
     }
 

@@ -31,6 +31,8 @@ final class Store: ObservableObject {
     private var remoteTick = 0
     /// host -> when its data was last refreshed, for hosts whose hub is currently unreachable
     @Published private(set) var staleHosts: [String: Date] = [:]
+    /// realm -> the machine its hub runs on (from the hub itself)
+    private var hubHosts: [String: String] = [:]
 
     func zoom(_ step: Double) { fontScale = step == 0 ? 1.0 : min(1.8, max(0.8, ((fontScale * 10).rounded() + step) / 10)) }
 
@@ -121,10 +123,16 @@ final class Store: ObservableObject {
         }
         let configDir = p.configDir, sid = t.sessionId
         let history = await Task.detached { Transcript.file(configDir: configDir, sessionId: sid).map { Transcript.load($0) } ?? [] }.value
-        // reconnecting an ended in-app chat reuses its row
-        if !fork, let old = chat(conversation: key) { chats.removeAll { $0.id == old.id } }
+        // reconnecting an ended in-app chat reuses its row, and keeps what was typed but not sent
+        var carried: [String] = []
+        if !fork, let old = chat(conversation: key) {
+            carried += [old.queued, old.draft].compactMap { $0 }.filter { !$0.isEmpty }
+            chats.removeAll { $0.id == old.id }
+        }
+        if !fork, let pending = TerminalOutbox.shared.take("\(state?.host ?? "")|\(key)") { carried.append(pending) }  // typed in its terminal view
         let c = ChatSession(profile: p, cwd: t.cwd, title: fork ? "\(t.title)（分支）" : t.title, history: history,
                             sessionId: fork ? nil : t.sessionId)
+        c.draft = carried.joined(separator: "\n")
         adopt(c)
         c.start(resume: t.sessionId, fork: fork)
         Log.write("take-over profile=\(p.label) session=\(t.sessionId) fork=\(fork)")
@@ -176,6 +184,7 @@ final class Store: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         Log.write("start wd=\(Runner.toolchain.wd ?? "-") claude=\(Runner.toolchain.claude ?? "-")")
+        TerminalOutbox.shared.router = { [weak self] s in self?.route(for: s) }
         watcher.onState = { [weak self] st in self?.apply(st) }
         watcher.onError = { [weak self] e in self?.error = e }
         watcher.start()
@@ -207,7 +216,9 @@ final class Store: ObservableObject {
         let now = Date()
         for port in Set(st.views.values) {
             switch await Hubs.fetch(port: port) {
-            case .success(let list):
+            case .success(let hub):
+                let list = hub.sessions
+                if let h = hub.hub?.host { for (realm, p) in st.views where p == port { hubHosts[realm] = h } }
                 remoteCache[port] = (list.filter { $0.host != st.host && $0.status != "gone" }, now)
             case .failure:
                 guard let c = remoteCache[port] else { continue }
@@ -222,6 +233,20 @@ final class Store: ObservableObject {
         staleHosts = stale
         remote = remoteCache.values.flatMap(\.sessions)
             .sorted { ($0.host, $0.sortRank, -$0.statusSince) < ($1.host, $1.sortRank, -$1.statusSince) }
+        // the local snapshot may have moved on while the hubs answered: use the latest
+        TerminalOutbox.shared.flush((state?.sessions ?? []) + remote)
+    }
+
+    /// How text typed for a session reaches it: this machine's Terminal tab, or
+    /// `wd type` on its hub machine over ssh (tmux sessions only). nil = can't.
+    func route(for s: Session) -> TerminalOutbox.Route? {
+        guard let st = state else { return nil }
+        if s.host.isEmpty || s.host == st.host {
+            guard !s.isBackground, s.pid > 0, let p = st.profile(s.profile) else { return nil }
+            return .local(p)
+        }
+        guard !s.tmux.isEmpty, s.pid > 0, let r = st.hubs[s.realm], !r.targets.isEmpty, hubHosts[s.realm] == s.host else { return nil }
+        return .remote(r)
     }
 
     func remoteSession(id: String) -> Session? { remote.first { $0.remoteId == id } }
@@ -233,6 +258,7 @@ final class Store: ObservableObject {
         notifyTransitions(st.sessions)
         trackBackground(st.sessions)
         state = st
+        TerminalOutbox.shared.flush(st.sessions + remote)
         error = nil
         lastUpdate = Date()
     }

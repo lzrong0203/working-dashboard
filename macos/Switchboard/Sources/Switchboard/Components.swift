@@ -148,34 +148,149 @@ private struct HeightKey: PreferenceKey {
 }
 
 /// Text editor with a placeholder, a minimum height and a focus ring.
+/// The message box. Return sends (when `onSubmit` is set), Shift-Return or
+/// Option-Return adds a line; a Return that confirms an input-method candidate
+/// (注音、倉頡…) only confirms it. ⌘↩ buttons keep working alongside.
 struct PromptEditor: View {
     @Binding var text: String
     var placeholder: String
     var minHeight: CGFloat = 80
-    var focused: FocusState<Bool>.Binding
+    var autoFocus = false
     var tint: Color = .accentColor
+    var onSubmit: (() -> Void)?
+    @State private var focused = false
+    @Environment(\.sbScale) private var scale
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            TextEditor(text: $text)
-                .sbFont(.body)
-                .scrollContentBackground(.hidden)
-                .focused(focused)
-                .frame(minHeight: minHeight)
-                .accessibilityLabel(placeholder)
-            if text.isEmpty {
-                Text(placeholder)
-                    .foregroundStyle(.tertiary)
-                    .padding(.top, 1)
-                    .padding(.leading, 5)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
+        // the placeholder is drawn by the text view itself, so text still being
+        // composed in an input method hides it too
+        ComposerTextView(text: $text, placeholder: placeholder,
+                         fontSize: NSFont.preferredFont(forTextStyle: .body).pointSize * scale,
+                         editable: enabled, autoFocus: autoFocus, focused: $focused, onSubmit: onSubmit)
+            .frame(minHeight: minHeight)
+            .accessibilityLabel(placeholder)
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(focused.wrappedValue ? tint : tint.opacity(0.35),
-                                                          lineWidth: focused.wrappedValue ? 2 : 1))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(focused ? tint : tint.opacity(0.35), lineWidth: focused ? 2 : 1))
+    }
+}
+
+/// NSTextView underneath PromptEditor: the delegate's insertNewline command is
+/// only issued once no input method is composing, which makes Return-to-send
+/// safe for CJK input.
+struct ComposerTextView: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder = ""
+    var fontSize: CGFloat
+    var editable = true
+    var autoFocus = false
+    @Binding var focused: Bool
+    var onSubmit: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let tv = FocusTextView()
+        tv.delegate = context.coordinator
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.drawsBackground = false
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 5
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.textContainer?.widthTracksTextView = true
+        tv.font = .systemFont(ofSize: fontSize)
+        tv.string = text
+        tv.placeholder = placeholder
+        tv.onFocus = { [weak coordinator = context.coordinator] f in coordinator?.parent.focused = f }
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .noBorder
+        scroll.documentView = tv
+        if autoFocus { DispatchQueue.main.async { tv.window?.makeFirstResponder(tv) } }
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let tv = scroll.documentView as? NSTextView else { return }
+        if tv.string != text && !tv.hasMarkedText() { tv.string = text }
+        if tv.font?.pointSize != fontSize { tv.font = .systemFont(ofSize: fontSize) }
+        if let f = tv as? FocusTextView, f.placeholder != placeholder { f.placeholder = placeholder }
+        tv.isEditable = editable
+        tv.textColor = editable ? .textColor : .disabledControlTextColor
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: ComposerTextView
+        init(_ parent: ComposerTextView) { self.parent = parent }
+
+        func textDidChange(_ note: Notification) {
+            guard let tv = note.object as? NSTextView else { return }
+            parent.text = tv.string
+        }
+
+        func textView(_ tv: NSTextView, doCommandBy selector: Selector) -> Bool {
+            guard selector == #selector(NSResponder.insertNewline(_:)), let submit = parent.onSubmit else { return false }
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            if flags.contains(.shift) || flags.contains(.option) {
+                tv.insertNewlineIgnoringFieldEditor(nil)
+            } else if !flags.contains(.command) {  // ⌘↩ belongs to the send button
+                submit()
+            }
+            return true
+        }
+    }
+
+    final class FocusTextView: NSTextView {
+        var onFocus: ((Bool) -> Void)?
+        var placeholder = "" {
+            didSet { needsDisplay = true; setAccessibilityPlaceholderValue(placeholder) }
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            // `string` includes text an input method is still composing
+            guard string.isEmpty, !placeholder.isEmpty else { return }
+            let x = textContainerInset.width + (textContainer?.lineFragmentPadding ?? 0)
+            let rect = NSRect(x: x, y: textContainerInset.height, width: bounds.width - 2 * x, height: bounds.height)
+            (placeholder as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+                                           attributes: [.font: font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                                                        .foregroundColor: NSColor.placeholderTextColor])
+        }
+
+        override func didChangeText() {
+            super.didChangeText()
+            needsDisplay = true
+        }
+
+        override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+            super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+            needsDisplay = true
+        }
+
+        override func unmarkText() {
+            super.unmarkText()
+            needsDisplay = true
+        }
+        override func becomeFirstResponder() -> Bool {
+            let ok = super.becomeFirstResponder()
+            if ok { onFocus?(true) }
+            return ok
+        }
+        override func resignFirstResponder() -> Bool {
+            let ok = super.resignFirstResponder()
+            if ok { onFocus?(false) }
+            return ok
+        }
     }
 }
 

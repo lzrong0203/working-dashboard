@@ -44,6 +44,15 @@ struct MainWindow: View {
 
 struct Sidebar: View {
     @EnvironmentObject var store: Store
+    @ObservedObject private var outbox = TerminalOutbox.shared
+
+    /// Unsent messages whose session is gone from every list (e.g. a remote row
+    /// that disappeared): still here to copy or throw away.
+    private var orphans: [(key: String, text: String)] {
+        let host = store.state?.host ?? ""
+        let shown = Set(((store.state?.sessions ?? []) + store.remote).map(\.outboxKey) + store.parked.map { "\(host)|\($0.id)" })
+        return outbox.unsent.filter { !shown.contains($0.key) }.map { ($0.key, $0.value) }.sorted { $0.key < $1.key }
+    }
 
     var body: some View {
         List(selection: $store.selection) {
@@ -63,6 +72,24 @@ struct Sidebar: View {
                     ForEach(store.remoteWaiting) { s in RemoteRow(session: s, showRealm: true).tag("remote:\(s.remoteId)") }
                 } header: {
                     Label("需要你（\(store.waitingCount)）", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
+                }
+            }
+            if !orphans.isEmpty {
+                Section("沒送出的訊息") {
+                    ForEach(orphans, id: \.key) { o in
+                        HStack(spacing: 6) {
+                            Text(o.text.replacingOccurrences(of: "\n", with: " ")).lineLimit(2).sbFont(.caption1)
+                            Spacer(minLength: 2)
+                            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(o.text, forType: .string) } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless).help("複製")
+                            Button { outbox.dropUnsent(o.key) } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless).help("丟掉")
+                        }
+                        .help("它的 session 已經不在了：\(o.key.split(separator: "|").first.map(String.init) ?? "")")
+                        .selectionDisabled()
+                    }
                 }
             }
             ForEach(store.allRealms, id: \.self) { realm in
@@ -175,6 +202,7 @@ struct SessionRowView: View {
     let session: Session
     var showRealm = false
     @EnvironmentObject var store: Store
+    @ObservedObject private var outbox = TerminalOutbox.shared
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -192,6 +220,8 @@ struct SessionRowView: View {
     }
 
     private var subtitle: String {
+        if outbox.queued[session.outboxKey] != nil { return "有一則排隊中，它停下來就送 · \(session.statusText)" }
+        if outbox.unsent[session.outboxKey] != nil { return "有一則沒送出 · \(session.statusText)" }
         if session.isWaiting { return session.statusText }
         let place = session.isBackground ? "背景" : "終端機"
         return "\(session.profile) · \(place) · \(session.folderName) · \(relativeTime(ms: session.statusSince))"
@@ -248,20 +278,192 @@ struct Placeholder: View {
     }
 }
 
-/// Per terminal session, kept while the app runs: unsent text, and which
-/// sessions have a send in flight (so leaving and coming back can't send twice).
+/// Per session, kept while the app runs: the unsent text in its box, messages
+/// queued until it's idle, messages that couldn't be sent, sends in flight (so
+/// nothing goes twice) and the last result. Queued messages go out from
+/// `flush`, on every snapshot, whichever session is on screen -- but only to
+/// the same process they were queued for. Text reaches a session through
+/// `router`: its Terminal tab here, or `wd type` on another machine. The box
+/// itself is only changed by you (never behind an input method's back).
 @MainActor final class TerminalOutbox: ObservableObject {
+    enum Route { case local(ProfileInfo), remote(HubRoute) }
+    struct Note { let text: String; let ok: Bool }
+    struct Queued { var text: String; let pid: Int; let host: String; let profile: String }
     static let shared = TerminalOutbox()
-    var drafts: [String: String] = [:]
+    var router: (Session) -> Route? = { _ in nil }
+    @Published var drafts: [String: String] = [:]
+    @Published private(set) var queued: [String: Queued] = [:]
+    @Published private(set) var unsent: [String: String] = [:]
     @Published private(set) var sending: Set<String> = []
+    @Published var notes: [String: Note] = [:]
 
-    func send(_ key: String, text: String, op: @escaping () async -> Result<Void, Error>) async -> Result<Void, Error> {
-        guard !sending.contains(key) else { return .failure(SBError("上一則還在送。")) }
+    /// Sends now when the session is idle, otherwise queues it for this process.
+    func submit(_ text: String, to s: Session) {
+        let key = s.outboxKey
+        drafts[key] = nil
+        notes[key] = nil
+        if s.status == "idle" && queued[key] == nil && !sending.contains(key) {
+            deliver(text, to: s)
+        } else if var q = queued[key], q.pid == s.pid {
+            q.text += "\n" + text
+            queued[key] = q
+        } else {
+            queued[key] = Queued(text: text, pid: s.pid, host: s.host, profile: s.profile)
+        }
+    }
+
+    /// Takes a queued message back (into the unsent banner, from where it can go back into the box).
+    func cancel(_ key: String) {
+        guard let q = queued.removeValue(forKey: key) else { return }
+        keepUnsent(key, q.text)
+    }
+
+    /// "放回輸入框": a click, so it can't collide with text being composed.
+    func restoreUnsent(_ key: String) {
+        guard let u = unsent.removeValue(forKey: key) else { return }
+        drafts[key] = (drafts[key] ?? "").isEmpty ? u : u + "\n" + (drafts[key] ?? "")
+    }
+
+    func dropUnsent(_ key: String) { unsent[key] = nil }
+
+    /// For a conversation continued elsewhere (an in-app chat): its unsent text and draft.
+    func take(_ key: String) -> String? {
+        let parts = [unsent.removeValue(forKey: key), queued.removeValue(forKey: key)?.text, drafts.removeValue(forKey: key)]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        notes[key] = nil
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    /// Called with every snapshot (this machine's and the hubs'): sends what's
+    /// queued for sessions that are idle now -- if it's still the same process.
+    func flush(_ sessions: [Session]) {
+        for (key, q) in queued where !sending.contains(key) {
+            guard let s = sessions.first(where: { $0.outboxKey == key }) else {
+                queued[key] = nil
+                keepUnsent(key, q.text, why: "它已經結束，排隊的訊息沒有送出。")
+                continue
+            }
+            guard s.pid == q.pid, s.host == q.host, s.profile == q.profile else {
+                queued[key] = nil
+                keepUnsent(key, q.text, why: "它重新開過（換了一個行程），排隊的訊息沒有送出。")
+                continue
+            }
+            guard s.status == "idle" else { continue }
+            queued[key] = nil
+            deliver(q.text, to: s)
+        }
+    }
+
+    private func deliver(_ text: String, to s: Session) {
+        let key = s.outboxKey
+        guard let route = router(s) else {
+            keepUnsent(key, text, why: "沒辦法送到這個 session。")
+            return
+        }
         sending.insert(key)
-        defer { sending.remove(key) }
-        let r = await op()
-        if case .success = r, drafts[key] == text { drafts[key] = nil }
-        return r
+        Task {
+            let r: Result<Void, Error>
+            var local = false
+            switch route {
+            case .local(let p):
+                local = true
+                r = await Runner.sendToTerminal(sessionId: s.sessionId, pid: s.pid, profile: p, text: text)
+            case .remote(let hub):
+                r = await Runner.sendRemote(targets: hub.targets, wdCommand: hub.cmd, pid: s.pid, sessionId: s.sessionId, text: text)
+            }
+            sending.remove(key)
+            switch r {
+            case .success:
+                notes[key] = Note(text: local ? "已送到終端機" : "已送到 \(s.host)", ok: true)
+            case .failure(let e as Runner.TerminalSendError) where e.retryLater:
+                // back to the front of the queue, still for this process
+                let rest = queued[key]?.text
+                queued[key] = Queued(text: rest.map { text + "\n" + $0 } ?? text, pid: s.pid, host: s.host, profile: s.profile)
+            case .failure(let e):
+                keepUnsent(key, text, why: e.localizedDescription)
+            }
+        }
+    }
+
+    private func keepUnsent(_ key: String, _ text: String, why: String? = nil) {
+        unsent[key] = unsent[key].map { $0 + "\n" + text } ?? text
+        if let why { notes[key] = Note(text: why, ok: false) }
+    }
+}
+
+/// A message that couldn't go out: put it back into the box, or throw it away.
+struct UnsentBanner: View {
+    let text: String
+    let restore: (() -> Void)?
+    let drop: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.bubble").foregroundStyle(.red)
+            Text("沒送出：").foregroundStyle(.secondary)
+            Text(text.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail).textSelection(.enabled)
+            Spacer(minLength: 4)
+            if let restore { Button("放回輸入框", action: restore).controlSize(.small) }
+            Button("丟掉", action: drop).controlSize(.small)
+        }
+        .sbFont(.caption1)
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.red.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// The message box under a session that isn't an in-app chat: Return sends,
+/// or queues while it works; queued text and the last result show above.
+struct SessionComposer: View {
+    let session: Session
+    @EnvironmentObject var store: Store
+    @ObservedObject private var outbox = TerminalOutbox.shared
+
+    private var key: String { session.outboxKey }
+    private var draft: Binding<String> {
+        Binding(get: { outbox.drafts[key] ?? "" }, set: { outbox.drafts[key] = $0.isEmpty ? nil : $0 })
+    }
+    private var canSend: Bool {
+        !store.demo && store.route(for: session) != nil && !(outbox.drafts[key] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var target: String { session.host.isEmpty || session.host == store.state?.host ? "它的終端機分頁" : "\(session.host) 上它的 tmux 窗格" }
+    private var hint: String {
+        if session.status == "idle" { return "打字送進\(target)…（↩ 送出，⇧↩ 換行）" }
+        return session.isWaiting ? "它在等你批准；現在送出會排隊，處理完、它停下來就送"
+            : "它正在工作；現在送出會排隊，它停下來就送"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let q = outbox.queued[key] {
+                QueuedBanner(text: q.text, note: "它停下來就送") { outbox.cancel(key) }
+            }
+            if let u = outbox.unsent[key] {
+                UnsentBanner(text: u, restore: { outbox.restoreUnsent(key) }, drop: { outbox.dropUnsent(key) })
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                PromptEditor(text: draft, placeholder: hint, minHeight: 40, tint: realmColor(session.realm), onSubmit: send)
+                    .frame(height: 70)
+                Button { send() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(canSend ? realmColor(session.realm) : Color.secondary.opacity(0.4))
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(!canSend)
+                    .help(session.status == "idle" ? "送到\(target)（↩ 或 ⌘↩）"
+                          : "排隊：它停下來才打進去（工作中按下的 Enter 可能會落在權限選單上）")
+                    .accessibilityLabel(session.status == "idle" ? "送出" : "排隊，等它停下來再送")
+            }
+            if let n = outbox.notes[key] {
+                Label(n.text, systemImage: n.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .sbFont(.caption1).foregroundStyle(n.ok ? .green : .red).textSelection(.enabled)
+            }
+        }
+    }
+
+    private func send() {
+        guard canSend, let text = outbox.drafts[key] else { return }
+        outbox.submit(text, to: session)
     }
 }
 
@@ -274,9 +476,6 @@ struct ExternalSessionView: View {
     @State private var tail: TranscriptTail?
     @State private var busy = false
     @State private var note: String?
-    @State private var sent: String?
-    @State private var draft = ""
-    @FocusState private var draftFocused: Bool
     @ObservedObject private var outbox = TerminalOutbox.shared
 
     var body: some View {
@@ -288,63 +487,15 @@ struct ExternalSessionView: View {
             actionBar
         }
         .task(id: store.lastUpdate) { await reload() }
-        .onAppear { draft = outbox.drafts[session.conversation] ?? "" }
-        .onChange(of: draft) { outbox.drafts[session.conversation] = draft.isEmpty ? nil : draft }
     }
 
     /// Terminal sessions: what you type here goes into its Terminal tab.
     private var canType: Bool { !session.isBackground && session.pid > 0 }
-    private var sendingHere: Bool { outbox.sending.contains(session.conversation) }
-    /// only while it's idle: a Return typed while it works could land on a permission prompt
-    private var idle: Bool { session.status == "idle" }
-    private var canSend: Bool {
-        canType && idle && !sendingHere && !busy && !store.demo && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-    private var composerHint: String {
-        if session.isWaiting { return "它在等你批准，請先切到終端機處理" }
-        if !idle { return "它正在工作，停下來後才能從這裡送（要插話請切到終端機）" }
-        return "打字送進它的終端機分頁…（⌘↩ 送出）"
-    }
-
-    @ViewBuilder private var terminalComposer: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            PromptEditor(text: $draft, placeholder: composerHint,
-                         minHeight: 40, focused: $draftFocused, tint: realmColor(session.realm))
-                .frame(height: 70)
-                .disabled(session.isWaiting || sendingHere)
-            Button { sendToTerminal() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
-                .buttonStyle(.plain)
-                .foregroundStyle(canSend ? realmColor(session.realm) : Color.secondary.opacity(0.4))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!canSend)
-                .help(idle ? "送到它的終端機分頁（⌘↩）" : "只有它閒置時能送：這時按下的 Enter 可能會選到權限選單的選項")
-                .accessibilityLabel("送到終端機")
-        }
-    }
-
-    private func sendToTerminal() {
-        guard canSend, let p = store.profile(session.profile) else { return }
-        let text = draft, key = session.conversation, sid = session.sessionId, pid = session.pid
-        outbox.drafts[key] = text
-        note = nil
-        sent = nil
-        Task {
-            let r = await outbox.send(key, text: text) { await Runner.sendToTerminal(sessionId: sid, pid: pid, profile: p, text: text) }
-            switch r {
-            case .success:
-                if draft == text { draft = "" }
-                sent = "已送到終端機"
-                store.refresh()
-            case .failure(let e):
-                note = e.localizedDescription
-            }
-        }
-    }
 
     private var actionBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(explanation).sbFont(.callout).foregroundStyle(.secondary)
-            if canType { terminalComposer }
+            if canType { SessionComposer(session: session) }
             HStack(spacing: 8) {
                 if session.isBackground {
                     Button { act { await take(fork: false) } } label: { Label("在總機接手", systemImage: "bubble.left.and.text.bubble.right") }
@@ -366,8 +517,7 @@ struct ExternalSessionView: View {
                     }
                 }
                 Spacer()
-                if let sent, note == nil { Label(sent, systemImage: "checkmark.circle.fill").sbFont(.caption1).foregroundStyle(.green) }
-                if busy || sendingHere { ProgressView().controlSize(.small) }
+                if busy || outbox.sending.contains(session.outboxKey) { ProgressView().controlSize(.small) }
             }
             .disabled(busy || store.demo)
             if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).textSelection(.enabled) }
@@ -381,8 +531,8 @@ struct ExternalSessionView: View {
             return session.isWaiting ? "它在背景等你回覆。用「在終端機打開」回覆權限，或接手到總機（那個待批准的動作會取消）。"
                 : "這是背景執行的 session。接手後就能在這裡直接對話。"
         }
-        return session.isWaiting ? "它在終端機裡等你批准或回答問題。請切過去處理（或用網頁接手）；這時不能從這裡送字，免得誤選選項。"
-            : "這個 session 開在終端機裡。它閒置時，在下面打字會直接送進那個 Terminal 分頁，跟你在那裡打字一樣；要批准權限或插話時請切到終端機。"
+        return session.isWaiting ? "它在終端機裡等你批准或回答問題。請切過去處理（或用網頁接手）；這時送出的訊息會先排隊，免得誤選選項。"
+            : "這個 session 開在終端機裡。在下面打字送出，會打進那個 Terminal 分頁，跟你在那裡打字一樣；它正在工作時會先排隊，停下來才送。要批准權限請切到終端機。"
     }
 
     /// Reads only what was appended since last time, off the main thread.
@@ -419,6 +569,9 @@ struct ExternalSessionView: View {
 struct ParkedView: View {
     let parked: ParkedSession
     @EnvironmentObject var store: Store
+    @ObservedObject private var outbox = TerminalOutbox.shared
+    /// its outbox entry: a conversation that ended on this machine
+    private var parkedKey: String { "\(store.state?.host ?? "")|\(parked.id)" }
     @State private var items: [ChatItem] = []
     @State private var note: String?
 
@@ -440,6 +593,11 @@ struct ParkedView: View {
             }
             .padding(12)
             .background(.bar)
+            if let u = outbox.unsent[parkedKey] {
+                UnsentBanner(text: u, restore: nil, drop: { outbox.dropUnsent(parkedKey) })
+                    .padding(.horizontal, 12).padding(.bottom, 8)
+                    .help("按「在總機接著做」時，這段字會放進新對話的輸入框")
+            }
             if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).padding(.bottom, 8) }
         }
         .task {

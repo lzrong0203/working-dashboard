@@ -19,7 +19,6 @@ struct DispatchView: View {
     @State private var sending = false
     @State private var message: String?
     @State private var failed = false
-    @FocusState private var promptFocused: Bool
 
     private var profiles: [ProfileInfo] { store.state?.profiles ?? [] }
     private var profile: ProfileInfo? { store.state?.profile(profileLabel) }
@@ -63,8 +62,8 @@ struct DispatchView: View {
             }
 
             section("要做什麼") {
-                PromptEditor(text: $prompt, placeholder: "例如：把 README 的安裝步驟補完整，跑過測試再跟我說結果",
-                             minHeight: 120, focused: $promptFocused)
+                PromptEditor(text: $prompt, placeholder: "例如：把 README 的安裝步驟補完整，跑過測試再跟我說結果（↩ 送出，⇧↩ 換行）",
+                             minHeight: 120, autoFocus: true, onSubmit: { if canSend { send() } })
                     .disabled(sending)
             }
 
@@ -111,7 +110,6 @@ struct DispatchView: View {
             if folder.isEmpty, let p = profile {
                 folder = UserDefaults.standard.string(forKey: "dispatch.folder.\(p.label)") ?? ""
             }
-            promptFocused = true
         }
     }
 

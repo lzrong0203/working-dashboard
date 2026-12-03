@@ -28,6 +28,8 @@ import sys
 import time
 import unicodedata
 from dataclasses import dataclass
+
+from wd.snapshot import REPLY_MAX, _clip_lines
 from datetime import datetime
 from pathlib import Path
 
@@ -366,7 +368,9 @@ class TranscriptTail:
                 st.activity_at = _iso_ms(d.get("timestamp", "")) or st.last_ts
             text = "\n".join(x["text"] for x in parts if isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str))
             if text.strip():
-                st.last_reply = text.strip()[:2000]
+                # normalized and clipped here, once, the same way redact() would (so a
+                # cut is always marked with …)
+                st.last_reply = _clip_lines(text, REPLY_MAX)
                 st.last_reply_at = _iso_ms(d.get("timestamp", ""))
         if d.get("gitBranch"):
             st.git_branch = str(d["gitBranch"])

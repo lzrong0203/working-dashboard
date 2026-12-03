@@ -87,11 +87,57 @@ enum SelfTest {
             if items.contains(where: { $0.kind == .user && $0.text == text }) {
                 let replied = items.contains { $0.kind == .assistant && $0.text.contains(token) }
                 print("received as one message; replied=\(replied)")
-                if replied { return 0 }
+                if replied { return await checkQueue(sid: sid, profile: p, wd: wd, url: url) }
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
         print("message or reply not found in transcript"); return 1
+    }
+
+    /// Queue: make the session busy, submit while it works, and expect the
+    /// message to go out by itself once it's idle (snapshots drive the flush).
+    private static func checkQueue(sid: String, profile p: ProfileInfo, wd: String, url: URL) async -> Int32 {
+        func snapshot() async -> [Session] {
+            let r = await Runner.run(wd, ["sessions", "--json"], env: Runner.baseEnv(path: Runner.toolchain.path), timeout: 30)
+            let dec = JSONDecoder()
+            dec.keyDecodingStrategy = .convertFromSnakeCase
+            return (try? dec.decode(LocalState.self, from: Data(r.out.utf8)))?.sessions ?? []
+        }
+        let busyText = "請從 1 數到 40，每個數字一行，不要使用任何工具"
+        var started = false
+        for _ in 0..<30 where !started {  // the first reply may still be finishing
+            guard let s = await snapshot().first(where: { $0.sessionId == sid }) else { print("session gone"); return 1 }
+            if case .success = await Runner.sendToTerminal(sessionId: sid, pid: s.pid, profile: p, text: busyText) { started = true; break }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        guard started else { print("could not start the busy turn"); return 1 }
+        var busy: Session?
+        for _ in 0..<20 {
+            if let s = await snapshot().first(where: { $0.sessionId == sid }), s.status == "busy" { busy = s; break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        guard let b = busy else { print("never saw it busy"); return 1 }
+        let token = "sbq-\(UUID().uuidString.prefix(6))"
+        let text = "只回覆 \(token)"
+        let outbox = TerminalOutbox.shared
+        outbox.router = { _ in .local(p) }
+        outbox.submit(text, to: b)
+        guard outbox.queued[b.outboxKey] != nil else { print("not queued while busy"); return 1 }
+        print("queued while busy")
+        let end = Date().addingTimeInterval(180)
+        while Date() < end {
+            outbox.flush(await snapshot())
+            let items = Transcript.load(url)
+            if items.contains(where: { $0.kind == .assistant && $0.text.contains(token) }) {
+                let after = items.firstIndex { $0.kind == .user && $0.text == text } ?? -1
+                let counted = items.firstIndex { $0.kind == .user && $0.text == busyText } ?? Int.max
+                print("queued message sent after the busy turn: \(after > counted)")
+                return after > counted ? 0 : 1
+            }
+            if let n = outbox.notes[b.outboxKey], !n.ok { print("queue failed: \(n.text)"); return 1 }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+        print("queued message not delivered"); return 1
     }
 
     private static func wait(_ c: ChatSession, timeout: TimeInterval = 120, for done: (ChatSession) -> Bool) async -> Bool {

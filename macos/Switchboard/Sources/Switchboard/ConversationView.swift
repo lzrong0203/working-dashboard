@@ -5,7 +5,6 @@ import SwiftUI
 struct ConversationView: View {
     @ObservedObject var chat: ChatSession
     @EnvironmentObject var store: Store
-    @FocusState private var composerFocused: Bool
     @State private var reconnectNote: String?
 
     var body: some View {
@@ -50,6 +49,10 @@ struct ConversationView: View {
 
     @ViewBuilder private var composer: some View {
         if case .ended(let why) = chat.phase {
+            if !chat.draft.isEmpty {
+                Label("有一段還沒送出的字，按「重新接上」後會放回輸入框。", systemImage: "exclamationmark.bubble")
+                    .sbFont(.caption1).foregroundStyle(.orange).padding(.horizontal, 12).padding(.top, 8)
+            }
             HStack {
                 Text(why).sbFont(.callout).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
@@ -73,18 +76,24 @@ struct ConversationView: View {
                 }
                 .sbFont(.caption1)
                 .foregroundStyle(.secondary)
+                if let q = chat.queued {
+                    QueuedBanner(text: q, note: "這一輪結束就送") {
+                        chat.queued = nil
+                        chat.draft = chat.draft.isEmpty ? q : q + "\n" + chat.draft
+                    }
+                }
                 HStack(alignment: .bottom, spacing: 8) {
                     PromptEditor(text: $chat.draft,
-                                 placeholder: chat.permission != nil ? "先處理上面的請求" : "跟 Claude 說…（⌘↩ 送出）",
-                                 minHeight: 44, focused: $composerFocused, tint: realmColor(chat.realm))
+                                 placeholder: chat.phase == .working ? "Claude 還在工作，現在送出會排隊，這一輪結束就送"
+                                     : "跟 Claude 說…（↩ 送出，⇧↩ 換行）",
+                                 minHeight: 44, tint: realmColor(chat.realm), onSubmit: submit)
                         .frame(height: 76)
-                        .disabled(chat.permission != nil)
                     Button { submit() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
                         .buttonStyle(.plain)
                         .foregroundStyle(canSend ? realmColor(chat.realm) : Color.secondary.opacity(0.4))
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(!canSend)
-                        .help(chat.phase == .working ? "Claude 還在工作，等這一輪結束再送" : "送出（⌘↩）")
+                        .help(chat.phase == .working ? "排隊：這一輪結束就送（↩ 或 ⌘↩）" : "送出（↩ 或 ⌘↩）")
                         .accessibilityLabel("送出到\(store.state?.realmLabel(chat.realm) ?? chat.realm)")
                 }
             }
@@ -92,14 +101,33 @@ struct ConversationView: View {
         }
     }
 
-    private var canSend: Bool {
-        chat.permission == nil && chat.phase != .working && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    private var canSend: Bool { !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func submit() {
         guard canSend else { return }
-        chat.send(chat.draft)
+        chat.sendOrQueue(chat.draft)
         chat.draft = ""
+    }
+}
+
+/// A message waiting for the session to finish its turn, with a way to take it back.
+struct QueuedBanner: View {
+    let text: String
+    let note: String
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "clock").foregroundStyle(.orange)
+            Text("排隊中，\(note)：").foregroundStyle(.secondary)
+            Text(text.replacingOccurrences(of: "\n", with: " ")).lineLimit(1).truncationMode(.tail)
+            Spacer(minLength: 4)
+            Button("取消，放回輸入框", action: cancel).controlSize(.small)
+        }
+        .sbFont(.caption1)
+        .padding(.horizontal, 8).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.10)))
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -283,13 +311,7 @@ struct ItemRow: View {
 struct AssistantText: View {
     let text: String
 
-    var body: some View {
-        Text(markdown(text)).frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func markdown(_ s: String) -> AttributedString {
-        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
-    }
+    var body: some View { MarkdownText(text: text) }
 }
 
 struct ToolRow: View {
@@ -350,11 +372,13 @@ struct CodeBlock: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ScrollView(.horizontal) {
+            // expanded, it scrolls both ways inside a fixed height (the full text can be long)
+            ScrollView(all ? [.horizontal, .vertical] : .horizontal) {
                 Text(all || text.count <= 3000 ? text : String(text.prefix(3000)) + "\n…")
                     .sbFont(.caption1, design: .monospaced)
                     .foregroundStyle(error ? .red : .primary)
                     .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: all ? 420 : nil)
             if text.count > 3000 {
