@@ -6,6 +6,7 @@ struct ConversationView: View {
     @ObservedObject var chat: ChatSession
     @EnvironmentObject var store: Store
     @State private var reconnectNote: String?
+    @State private var sentCount = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,7 +25,7 @@ struct ConversationView: View {
             }
             Divider()
             MessageList(items: chat.items, streaming: chat.streaming, working: chat.phase == .working,
-                        memoryKey: chat.conversation ?? "chat:\(chat.id)")
+                        memoryKey: chat.conversation ?? "chat:\(chat.id)", followToken: sentCount)
             if let p = chat.permission {
                 Group {
                     if p.rawTool == "AskUserQuestion" || p.tool == "AskUserQuestion" {
@@ -107,6 +108,7 @@ struct ConversationView: View {
         guard canSend else { return }
         chat.sendOrQueue(chat.draft)
         chat.draft = ""
+        sentCount += 1
     }
 }
 
@@ -164,6 +166,12 @@ struct ConversationHeader<Actions: View>: View {
     }
 }
 
+struct ScrollGeo: Equatable {
+    var offset: CGFloat
+    var content: CGFloat
+    var container: CGFloat
+}
+
 /// Where each conversation was scrolled to, so leaving it and coming back
 /// returns to the same place (kept while the app runs).
 @MainActor enum ScrollMemory {
@@ -177,6 +185,9 @@ struct MessageList: View {
     var working: Bool = false
     /// conversation key for ScrollMemory
     var memoryKey: String?
+    /// bumped when you send something: jump to the bottom and follow again
+    var followToken = 0
+    /// following the newest output; only you scrolling up turns it off
     @State private var atBottom = true
     /// first row drawn; older rows sit behind a button. Pinned to a row (not
     /// "the last N"), so new output doesn't slide what you're reading.
@@ -228,11 +239,18 @@ struct MessageList: View {
             }
             // keeps the top row in place when earlier rows are added above, and reports it
             .scrollPosition(id: $topId, anchor: .top)
-            // follow new output only while you're at the bottom; scrolled up, show a jump button
-            .onScrollGeometryChange(for: Bool.self) { g in
-                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 40
-            } action: { _, now in
-                atBottom = now
+            // follow new output until you scroll up yourself; the view getting shorter
+            // (a note under the composer) or the content growing doesn't count as leaving
+            .onScrollGeometryChange(for: ScrollGeo.self) { g in
+                ScrollGeo(offset: g.contentOffset.y, content: g.contentSize.height, container: g.containerSize.height)
+            } action: { old, new in
+                if new.offset + new.container >= new.content - 40 {
+                    atBottom = true
+                } else if new.offset < old.offset - 0.5 && new.content >= old.content - 0.5 {
+                    atBottom = false  // moved up without the content shrinking: that's you
+                } else if atBottom {
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
@@ -252,6 +270,11 @@ struct MessageList: View {
                 proxy.scrollTo("bottom", anchor: .bottom)
             }
             .onChange(of: streaming.count / 200) { if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: followToken) {
+                atBottom = true
+                if rows.count - start > 2 * Self.page { startId = rows[max(0, rows.count - Self.page)].id }
+                DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+            }
             .onChange(of: topId) { remember() }
             .onChange(of: atBottom) { remember() }
         }

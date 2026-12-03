@@ -317,12 +317,15 @@ struct Placeholder: View {
     }
     @Published private(set) var sending: Set<String> = []
     @Published var notes: [String: Note] = [:]
+    /// per session, bumped on every send (the transcript jumps to the bottom)
+    @Published private(set) var sentCount: [String: Int] = [:]
 
     /// Sends now when the session is idle, otherwise queues it for this process.
     func submit(_ text: String, to s: Session) {
         let key = s.outboxKey
         drafts[key] = nil
         notes[key] = nil
+        sentCount[key, default: 0] += 1
         if s.acceptsInput && queued[key] == nil && !sending.contains(key) {
             deliver(text, to: s)
         } else if var q = queued[key], q.pid == s.pid {
@@ -504,7 +507,8 @@ struct ExternalSessionView: View {
             ConversationHeader(title: session.title, realm: session.realm, profile: session.profile, cwd: session.cwd,
                                status: session.status, statusText: session.statusText) { EmptyView() }
             Divider()
-            MessageList(items: items, working: session.isWorking, memoryKey: session.conversation)
+            MessageList(items: items, working: session.isWorking, memoryKey: session.conversation,
+                        followToken: outbox.sentCount[session.outboxKey] ?? 0)
             actionBar
         }
         .task(id: store.lastUpdate) { await reload() }
