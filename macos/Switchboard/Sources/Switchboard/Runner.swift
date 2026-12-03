@@ -381,6 +381,8 @@ enum Runner {
         switch info["status"] as? String ?? "" {
         case "idle", "shell": break  // at its prompt ("shell": a background command is still running)
         case "waiting": return TerminalSendError("它正在等你回覆權限或問題。", retryLater: true)
+        case "busy" where await turnOver(configDir: profile.configDir, sessionId: sessionId):
+            break  // its turn has ended: Claude Code says busy while background agents run, but takes input
         case "busy": return TerminalSendError("它正在工作。", retryLater: true)
         case let other: return TerminalSendError("它現在不在等輸入（\(other)），這則沒有送出。")
         }
@@ -390,6 +392,12 @@ enum Runner {
             return TerminalSendError("它現在不在那個終端機分頁的前景（可能被暫停了），這則沒有送出。")
         }
         return nil
+    }
+
+    private static func turnOver(configDir: String, sessionId: String) async -> Bool {
+        await Task.detached {
+            Transcript.file(configDir: configDir, sessionId: sessionId).map(Transcript.turnEnded) ?? false
+        }.value
     }
 
     private static func terminalScript(send: Bool) -> String {

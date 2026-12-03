@@ -9,7 +9,9 @@ Sources, cheapest first:
    kept only if its process provably runs with this config dir (``read_env``).
 2. The tail of each session's transcript ``projects/*/<sessionId>.jsonl`` --
    only the newest ``ai-title``, ``last-prompt``, ``away_summary`` (Claude's own
-   "what I'm doing / what's next" note) and ``gitBranch``. Read incrementally:
+   "what I'm doing / what's next" note), ``gitBranch``, and whether the last
+   turn has ended (Claude Code keeps the status "busy" while background agents
+   run, though its prompt already takes input). Read incrementally:
    after the first read we only parse bytes appended since the last poll.
 3. ``claude agents --json`` -- the documented interface, used only as a fallback
    when the registry dir is missing (it spawns a ~150 MB process each call).
@@ -51,6 +53,56 @@ ACTIVITY = {
 
 def activity_of(name: str) -> str:
     return ACTIVITY.get(name, "tool" if name else "")
+
+
+_TURN_HEAD = 600  # the record type and subtype come first in Claude Code's lines
+
+
+def turn_marker(line: bytes) -> tuple[bool, int] | None:
+    """What one transcript line says about the main thread's turn:
+    (True, background agents) for Claude Code's end-of-turn record,
+    (False, 0) for a main-thread message (a turn is under way), None otherwise."""
+    if b'"turn_duration"' not in line and b'"user"' not in line and b'"assistant"' not in line:
+        return None
+    head = line[:_TURN_HEAD]
+    if b'"isSidechain":true' in head:
+        return None
+    if b'"type":"system"' in head and b'"subtype":"turn_duration"' in head:
+        m = re.search(rb'"pendingBackgroundAgentCount":(\d+)', head)
+        return True, int(m.group(1)) if m else 0
+    if b'"type":"user"' in head or b'"type":"assistant"' in head:
+        return False, 0
+    try:  # an unfamiliar layout: parse it rather than guess
+        d = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(d, dict) or d.get("isSidechain"):
+        return None
+    if d.get("type") == "system" and d.get("subtype") == "turn_duration":
+        n = d.get("pendingBackgroundAgentCount")
+        return True, n if isinstance(n, int) and n > 0 else 0
+    return (False, 0) if d.get("type") in ("user", "assistant") else None
+
+
+def turn_ended(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bool:
+    """True when the transcript's last main-thread record ends a turn: the session
+    is at its prompt even if its status still says busy. Reads the file's end."""
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - max_bytes)
+            f.seek(start)
+            data = f.read(size - start)
+    except OSError:
+        return False
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # partial first line
+    for line in reversed(lines):
+        mark = turn_marker(line)
+        if mark is not None:
+            return mark[0]
+    return False
 
 
 def _first_ts(f) -> int:
@@ -281,6 +333,8 @@ class TailState:
     activity_at: int = 0
     first_ts: int = 0  # first timestamp in the transcript
     last_ts: int = 0  # latest timestamp seen while reading
+    turn_ended: bool = False  # the last main-thread record ends a turn (see turn_marker)
+    turn_agents: int = 0  # background agents still running when it ended
 
 
 class TranscriptTail:
@@ -331,6 +385,9 @@ class TranscriptTail:
         return st
 
     def _absorb(self, line: bytes) -> None:
+        mark = turn_marker(line)
+        if mark is not None:
+            self.state.turn_ended, self.state.turn_agents = mark
         # cheap prefilter: only parse the few record types we care about
         reply = b'"assistant"' in line and (b'"text"' in line or b'"tool_use"' in line)
         if not (reply or b'"ai-title"' in line or b'"last-prompt"' in line or b"away_summary" in line or b'"gitBranch"' in line):
@@ -374,6 +431,18 @@ class TranscriptTail:
                 st.last_reply_at = _iso_ms(d.get("timestamp", ""))
         if d.get("gitBranch"):
             st.git_branch = str(d["gitBranch"])
+
+
+def _detail(entry: dict, tail: TailState | None) -> str:
+    """What a waiting session waits for; "background" for a session whose status
+    says busy but whose turn has ended (background agents still running): it is
+    at its prompt and takes input."""
+    status = entry.get("status")
+    if status == "waiting":
+        return str(entry.get("waitingFor") or "")
+    if status == "busy" and tail is not None and tail.turn_ended:
+        return "background"
+    return ""
 
 
 def read_account(config_dir: Path) -> dict | None:
@@ -532,7 +601,7 @@ class ClaudeCollector:
                     kind=str(d.get("kind", "interactive")),
                     status=str(d.get("status", "unknown")),
                     status_since=int(d.get("statusUpdatedAt") or d.get("updatedAt") or 0),
-                    status_detail=str(d.get("waitingFor") or "") if d.get("status") == "waiting" else "",
+                    status_detail=_detail(d, t),
                     updated_at=int(d.get("updatedAt") or 0),
                     started_at=int(d.get("startedAt") or 0),
                     version=str(d.get("version", "")),

@@ -175,16 +175,20 @@ struct Session: Decodable, Identifiable, Hashable {
         return awaySummaryAt >= lastReplyAt ? awaySummary : lastReply
     }
 
-    /// At its prompt, so typed text is a new message: idle, or idle with a
-    /// background command still running (Claude Code's "shell", which wd shows as busy).
-    var acceptsInput: Bool { status == "idle" || (status == "busy" && statusDetail == "shell") }
-    /// Claude itself is working on a turn (not just a background command).
-    var isWorking: Bool { status == "busy" && statusDetail != "shell" }
+    /// At its prompt, so typed text is a new message: idle, or idle with
+    /// background work still running. wd shows both as busy: "shell" (Claude
+    /// Code's status for a background command) and "background" (its turn has
+    /// ended, but Claude Code says busy while background agents run).
+    var acceptsInput: Bool { status == "idle" || (status == "busy" && Self.backgroundOnly.contains(statusDetail)) }
+    /// Claude itself is working on a turn (not just background work).
+    var isWorking: Bool { status == "busy" && !Self.backgroundOnly.contains(statusDetail) }
+    private static let backgroundOnly: Set<String> = ["shell", "background"]
 
     var statusText: String {
         switch status {
         case "waiting": return statusDetail.isEmpty ? "等你回覆" : "等你：\(statusDetail)"
         case "busy" where statusDetail == "shell": return "閒置（背景指令還在跑）"
+        case "busy" where statusDetail == "background": return "閒置（背景子代理還在跑）"
         case "busy": return "工作中"
         case "idle": return "閒置"
         default: return status

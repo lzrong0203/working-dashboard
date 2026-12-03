@@ -42,6 +42,42 @@ enum Transcript {
         }.value
     }
 
+    /// True when the transcript's last main-thread record ends a turn (Claude
+    /// Code's "turn_duration"): the session is at its prompt even while its
+    /// status still says busy because background agents run. Same rule as wd's
+    /// `turn_marker`. Reads the file's end, so call it off the main thread.
+    static func turnEnded(_ url: URL) -> Bool {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? h.close() }
+        let size = (try? h.seekToEnd()) ?? 0
+        let start = size > 8_000_000 ? size - 8_000_000 : 0
+        try? h.seek(toOffset: start)
+        guard let data = try? h.readToEnd() else { return false }
+        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: true)
+        if start > 0, !lines.isEmpty { lines.removeFirst() }  // partial first line
+        for line in lines.reversed() {
+            if let ended = turnMarker(Data(line)) { return ended }
+        }
+        return false
+    }
+
+    /// true: an end-of-turn record; false: a main-thread message (a turn is
+    /// under way); nil: anything else.
+    static func turnMarker(_ line: Data) -> Bool? {
+        func has(_ d: Data, _ s: String) -> Bool { d.range(of: Data(s.utf8)) != nil }
+        guard has(line, "\"turn_duration\"") || has(line, "\"user\"") || has(line, "\"assistant\"") else { return nil }
+        let head = line.prefix(600)
+        if has(head, "\"isSidechain\":true") { return nil }
+        if has(head, "\"type\":\"system\"") && has(head, "\"subtype\":\"turn_duration\"") { return true }
+        if has(head, "\"type\":\"user\"") || has(head, "\"type\":\"assistant\"") { return false }
+        // an unfamiliar layout: parse it rather than guess
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              obj["isSidechain"] as? Bool != true else { return nil }
+        let type = obj["type"] as? String
+        if type == "system" { return obj["subtype"] as? String == "turn_duration" ? true : nil }
+        return type == "user" || type == "assistant" ? false : nil
+    }
+
     /// Every message line has one of these as a value (its type and its role),
     /// however the JSON is spaced; `parse` checks the real type.
     private static let messageTags = [Data("\"user\"".utf8), Data("\"assistant\"".utf8)]

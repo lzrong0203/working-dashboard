@@ -7,7 +7,10 @@ Everything is checked here, next to the session, right before typing:
 
 * the pid still belongs to that session (its ``sessions/<pid>.json``);
 * it is idle -- at a permission or question prompt the Return would pick an
-  option, so a busy or waiting session is reported as "try again later";
+  option, so a busy or waiting session is reported as "try again later". A
+  status of busy whose transcript shows the turn has ended counts as idle:
+  Claude Code keeps saying busy while background agents run, but its prompt
+  takes input;
 * it owns the foreground of its terminal -- a suspended session would hand the
   text to the shell;
 * the tmux pane that will receive the text is that process's terminal.
@@ -78,6 +81,23 @@ def _same_process(pid: int, entry: dict) -> bool:
     return started is not None and matches_entry(started[0], started[1], entry)
 
 
+def _transcript(config_dirs: list[Path], session_id: str) -> Path | None:
+    dirs = [str(d) for d in config_dirs] + glob.glob(os.path.expanduser("~/.claude*"))
+    for d in dirs:
+        hits = glob.glob(os.path.join(os.path.expanduser(d), "projects", "*", f"{session_id}.jsonl"))
+        if hits:
+            return Path(hits[0])
+    return None
+
+
+def turn_over(config_dirs: list[Path], session_id: str) -> bool:
+    """The session's last turn has ended (only background work is left)."""
+    from wd.collect.claude import turn_ended
+
+    path = _transcript(config_dirs, session_id)
+    return path is not None and turn_ended(path)
+
+
 def tty_of(pid: int) -> str:
     """'ttys003' / 'pts/3' (as ps prints it), or '' when there's none."""
     try:
@@ -118,13 +138,15 @@ def tmux_bin() -> str | None:
     return shutil.which("tmux") or next((p for d in _TMUX_DIRS if os.access(p := f"{d}/tmux", os.X_OK)), None)
 
 
-def _ready(config_dirs, pid, session_id, is_foreground) -> tuple[int, str, dict | None]:
+def _ready(config_dirs, pid, session_id, is_foreground, turn_done=turn_over) -> tuple[int, str, dict | None]:
     st = find_status(config_dirs, pid, session_id)
     if st is None:
         return REFUSED, "這個 session 已經結束或換了，沒有送出。", None
     status = str(st.get("status") or "")
     if status == "waiting":
         return RETRY, "它正在等你回覆權限或問題。", None
+    if status == "busy" and turn_done(config_dirs, session_id):
+        status = "idle"  # the turn ended; only background agents are still running
     if status == "busy":
         return RETRY, "它正在工作。", None
     if status not in ("idle", "shell"):  # "shell": at its prompt, a background command still running
@@ -145,12 +167,12 @@ def _tmux(cmd: list[str], data: str | None = None) -> tuple[bool, str]:
 
 
 def type_into(config_dirs: list[Path], pid: int, session_id: str, text: str,
-              tmux: str | None = None, is_foreground=foreground, tty=tty_of) -> tuple[int, str]:
+              tmux: str | None = None, is_foreground=foreground, tty=tty_of, turn_done=turn_over) -> tuple[int, str]:
     msg = payload(text)
     if not msg:
         return REFUSED, "沒有要送的內容。"
     with _lock(pid):
-        code, why, st = _ready(config_dirs, pid, session_id, is_foreground)
+        code, why, st = _ready(config_dirs, pid, session_id, is_foreground, turn_done)
         if code != OK:
             return code, why
         exe = tmux or tmux_bin()
@@ -171,7 +193,7 @@ def type_into(config_dirs: list[Path], pid: int, session_id: str, text: str,
             return ERROR, f"tmux 失敗：{err[:200]}"
         try:
             # staging took a moment: check again right before typing
-            code, why, _ = _ready(config_dirs, pid, session_id, is_foreground)
+            code, why, _ = _ready(config_dirs, pid, session_id, is_foreground, turn_done)
             if code != OK:
                 return code, why
             # paste (bracketed, LF kept) and Enter in one tmux command: nothing can come between them

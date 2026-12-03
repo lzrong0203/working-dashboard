@@ -287,6 +287,65 @@ class HubServerTest(unittest.TestCase):
         self.assertGreaterEqual(BoundedHTTPServer.request_queue_size, 64)
 
 
+# transcript records as Claude Code writes them (compact JSON, type first)
+TURN_USER = {"parentUuid": None, "isSidechain": False, "type": "user", "message": {"role": "user", "content": "hi"}}
+TURN_ASSISTANT = {"parentUuid": "a", "isSidechain": False, "type": "assistant",
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}}
+TURN_END = {"parentUuid": "b", "isSidechain": False, "type": "system", "subtype": "turn_duration",
+            "durationMs": 10, "pendingBackgroundAgentCount": 2}
+SIDE_USER = {"parentUuid": None, "isSidechain": True, "type": "user", "message": {"role": "user", "content": "sub"}}
+DATA_FLOW = {"type": "data-flow-records", "v": 1, "records": []}
+
+
+def _line(r) -> bytes:
+    return json.dumps(r, separators=(",", ":")).encode()
+
+
+class TurnTest(unittest.TestCase):
+    """Whether a session's last turn has ended, from its transcript."""
+
+    def test_markers(self):
+        from wd.collect.claude import turn_marker
+        self.assertEqual(turn_marker(_line(TURN_END)), (True, 2))
+        self.assertEqual(turn_marker(_line(TURN_USER)), (False, 0))
+        self.assertEqual(turn_marker(_line(TURN_ASSISTANT)), (False, 0))
+        self.assertIsNone(turn_marker(_line(SIDE_USER)))
+        self.assertIsNone(turn_marker(_line(DATA_FLOW)))
+        self.assertIsNone(turn_marker(_line({"type": "queue-operation", "operation": "enqueue"})))
+        # another layout (spaced, type last) is parsed instead of guessed
+        spaced = json.dumps({"message": {"role": "user", "content": "x" * 700}, "isSidechain": False, "type": "user"}).encode()
+        self.assertEqual(turn_marker(spaced), (False, 0))
+        spaced_end = json.dumps({"pad": "x" * 700, "type": "system", "subtype": "turn_duration"}).encode()
+        self.assertEqual(turn_marker(spaced_end), (True, 0))
+
+    def test_turn_ended_reads_the_end(self):
+        from wd.collect.claude import turn_ended
+        f = Path(tempfile.mkdtemp()) / "t.jsonl"
+        write = lambda *rs: f.write_bytes(b"".join(_line(r) + b"\n" for r in rs))  # noqa: E731
+        write(TURN_USER, TURN_ASSISTANT, TURN_END, DATA_FLOW, SIDE_USER)
+        self.assertTrue(turn_ended(f))
+        write(TURN_END, TURN_USER, TURN_ASSISTANT)
+        self.assertFalse(turn_ended(f))
+        write(DATA_FLOW)
+        self.assertFalse(turn_ended(f))  # nothing to go by: not ended
+        self.assertFalse(turn_ended(f.with_name("missing.jsonl")))
+
+    def test_collector_reports_background(self):
+        from wd.collect.claude import TranscriptTail, _detail
+        f = Path(tempfile.mkdtemp()) / "t.jsonl"
+        f.write_bytes(b"".join(_line(r) + b"\n" for r in (TURN_USER, TURN_ASSISTANT, TURN_END)))
+        tail = TranscriptTail(f)
+        st = tail.update()
+        self.assertEqual((st.turn_ended, st.turn_agents), (True, 2))
+        self.assertEqual(_detail({"status": "busy"}, st), "background")
+        self.assertEqual(_detail({"status": "idle"}, st), "")
+        self.assertEqual(_detail({"status": "waiting", "waitingFor": "permission"}, st), "permission")
+        with open(f, "ab") as h:  # read incrementally: a new turn starts
+            h.write(_line(TURN_USER) + b"\n")
+        self.assertFalse(tail.update().turn_ended)
+        self.assertEqual(_detail({"status": "busy"}, tail.state), "")
+
+
 class TermTypeTest(unittest.TestCase):
     """wd type: the far end of Switchboard's send-to-another-machine."""
 
@@ -352,6 +411,24 @@ class TermTypeTest(unittest.TestCase):
             self.status(status=st)
             self.assertEqual(self.run_type()[0], RETRY)
         self.assertFalse(self.log.exists())
+
+    def transcript(self, *records):
+        d = self.dir / "projects" / "-proj"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+
+    def test_busy_with_its_turn_over_takes_input(self):
+        # Claude Code keeps "busy" while background agents run, though its prompt takes input
+        from wd.termtype import OK, RETRY
+        self.status(status="busy")
+        self.transcript(TURN_USER, TURN_ASSISTANT, TURN_END, DATA_FLOW)
+        self.assertEqual(self.run_type()[0], OK)
+        # a background agent's report started a new turn: it is working again
+        self.transcript(TURN_USER, TURN_ASSISTANT, TURN_END, TURN_USER)
+        self.assertEqual(self.run_type()[0], RETRY)
+        self.status(status="waiting")  # a prompt waiting for an answer is never typed into
+        self.transcript(TURN_END)
+        self.assertEqual(self.run_type()[0], RETRY)
 
     def test_rechecks_after_staging(self):
         from wd.termtype import RETRY
