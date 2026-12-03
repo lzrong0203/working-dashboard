@@ -1,0 +1,284 @@
+import AppKit
+import Foundation
+import ServiceManagement
+import UserNotifications
+
+/// App state: the latest `wd sessions` snapshot, stopped background work that
+/// can still be continued, and "now waiting for you" notifications.
+@MainActor
+final class Store: ObservableObject {
+    @Published var state: LocalState?
+    @Published var error: String?
+    @Published var lastUpdate: Date?
+    @Published private(set) var parked: [ParkedSession] = []
+    /// conversations the app talks to directly (stream-json), newest first
+    @Published private(set) var chats: [ChatSession] = []
+    /// main-window selection: "chat:<id>", "conv:<profile|sessionId>" or "parked:<profile|sessionId>"
+    @Published var selection: String?
+    @Published var notifyOnWaiting: Bool = UserDefaults.standard.object(forKey: "notifyOnWaiting") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(notifyOnWaiting, forKey: "notifyOnWaiting") }
+    }
+
+    let demo = Launch.demo
+    private let watcher = Watcher()
+    private var lastStatus: [String: String]?
+    /// sessions seen, by conversation key; stoppedAt is set once one disappears
+    private var known: [String: ParkedSession] = [:]
+    private static let knownKey = "knownBackgroundSessions"
+    private static let keepSeconds: TimeInterval = 7 * 86400
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: Self.knownKey),
+           let list = try? JSONDecoder().decode([ParkedSession].self, from: data) {
+            known = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+
+    /// Live sessions not already shown as an in-app chat.
+    var externalSessions: [Session] {
+        // only chats with a live process own their conversation; an ended chat
+        // must not hide the same conversation running elsewhere
+        let owned = Set(chats.filter(\.isAlive).compactMap(\.conversation))
+        return (state?.sessions ?? []).filter { !owned.contains($0.conversation) }
+    }
+    var waiting: [Session] { externalSessions.filter(\.isWaiting).sorted { $0.statusSince < $1.statusSince } }
+    var chatsNeedingYou: [ChatSession] { chats.filter { $0.phase == .needsPermission } }
+    var waitingCount: Int { waiting.count + chatsNeedingYou.count }
+
+    func chat(id: String) -> ChatSession? { chats.first { $0.id == id } }
+    func chat(conversation: String) -> ChatSession? { chats.first { $0.conversation == conversation } }
+
+    /// New in-app conversation: starts claude in stream-json mode and sends the first prompt.
+    @discardableResult
+    func startChat(profile: ProfileInfo, folder: String, prompt: String, name: String) -> ChatSession {
+        let c = ChatSession(profile: profile, cwd: folder, title: name)
+        adopt(c)
+        if !demo {
+            c.start(name: name)
+            c.send(prompt)
+        }
+        return c
+    }
+
+    /// Continues a conversation in the app. Background work is stopped first and
+    /// resumed here (same conversation); `fork` continues a copy instead, which
+    /// leaves a session that is still open in a terminal untouched.
+    @Published private(set) var takingOver: Set<String> = []
+
+    func takeOver(_ t: Target, fork: Bool) async -> Result<ChatSession, Error> {
+        let key = "\(t.profile)|\(t.sessionId)"
+        guard !takingOver.contains(key) else { return .failure(SBError("正在接手中，請稍候。")) }
+        takingOver.insert(key)
+        defer { takingOver.remove(key) }
+        guard let p = profile(t.profile) else { return .failure(SBError("找不到 \(t.profile) 這個帳號的設定。")) }
+        if let want = t.configDir, want != p.configDir {
+            return .failure(SBError("「\(t.profile)」現在指向另一個帳號設定，為了不用錯帳號，沒有接手。"))
+        }
+        if p.realm != t.realm {
+            return .failure(SBError("「\(t.profile)」現在屬於另一邊（\(p.realm)），為了不用錯帳號，沒有接手。"))
+        }
+        // claude -p skips the trust prompt: check the folder against the account's trust now
+        guard isTrusted(t.cwd, by: p) else {
+            return .failure(SBError("「\(p.label)」帳號沒有信任 \(t.cwd)，所以沒有接手。"))
+        }
+        if !fork, let c = chat(conversation: key), c.isAlive {
+            selection = "chat:\(c.id)"
+            return .success(c)
+        }
+        if !fork {
+            // recheck now, not the last snapshot: it may have been resumed in a terminal since
+            if let live = session(conversation: "\(t.profile)|\(t.sessionId)"), !live.isBackground {
+                return .failure(SBError("它現在開在終端機裡。要在總機繼續，請用「分出一份接著聊」，或先在那邊 /exit。"))
+            }
+            if case .failure(let e) = await Runner.ensureStopped(t, profile: p, force: false) { return .failure(e) }
+        }
+        let history = Transcript.file(configDir: p.configDir, sessionId: t.sessionId).map { Transcript.load($0) } ?? []
+        // reconnecting an ended in-app chat reuses its row
+        if !fork, let old = chat(conversation: key) { chats.removeAll { $0.id == old.id } }
+        let c = ChatSession(profile: p, cwd: t.cwd, title: fork ? "\(t.title)（分支）" : t.title, history: history,
+                            sessionId: fork ? nil : t.sessionId)
+        adopt(c)
+        c.start(resume: t.sessionId, fork: fork)
+        Log.write("take-over profile=\(p.label) session=\(t.sessionId) fork=\(fork)")
+        return .success(c)
+    }
+
+    func closeChat(_ c: ChatSession) {
+        c.close()
+        chats.removeAll { $0.id == c.id }
+        if selection == "chat:\(c.id)" { selection = nil }
+    }
+
+    private func adopt(_ c: ChatSession) {
+        c.onPhaseChange = { [weak self] c in self?.chatPhaseChanged(c) }
+        // remember app-started conversations as soon as they have an id, so they
+        // show up under 最近結束 even if no snapshot ever saw them
+        c.onSessionId = { [weak self] c in self?.remember(c) }
+        c.isSelected = { [weak self, weak c] in
+            guard let self, let c else { return false }
+            return NSApp.isActive && self.selection == "chat:\(c.id)"
+        }
+        chats.insert(c, at: 0)
+        selection = "chat:\(c.id)"
+    }
+
+    private func chatPhaseChanged(_ c: ChatSession) {
+        objectWillChange.send()
+        if case .ended = c.phase { recomputeParked() }
+        // no alert for the conversation you're looking at
+        guard c.phase == .needsPermission, notifyOnWaiting, canNotify, !c.isSelected() else { return }
+        let n = UNMutableNotificationContent()
+        n.title = "\(c.title) 要你批准"
+        n.body = [state?.realmLabel(c.realm) ?? c.realm, c.permission?.summary ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        n.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "perm-\(c.id)-\(Date().timeIntervalSince1970)", content: n, trigger: nil))
+    }
+
+    func start() {
+        if demo {
+            state = Demo.state
+            parked = Demo.parked
+            lastUpdate = Date()
+            if let p = state?.profiles.first { adopt(Demo.chat(p)) }
+            return
+        }
+        if canNotify {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        Log.write("start wd=\(Runner.toolchain.wd ?? "-") claude=\(Runner.toolchain.claude ?? "-")")
+        watcher.onState = { [weak self] st in self?.apply(st) }
+        watcher.onError = { [weak self] e in self?.error = e }
+        watcher.start()
+    }
+
+    func refresh() {
+        if !demo { watcher.poke() }
+    }
+
+    private func apply(_ st: LocalState) {
+        if state == nil || error != nil { Log.write("state ok: \(st.sessions.count) sessions") }
+        notifyTransitions(st.sessions)
+        trackBackground(st.sessions)
+        state = st
+        error = nil
+        lastUpdate = Date()
+    }
+
+    func session(conversation: String) -> Session? { state?.sessions.first { $0.conversation == conversation } }
+
+    func target(conversation: String) -> Target? {
+        if let s = session(conversation: conversation) { return Target(s) }
+        if let p = parked.first(where: { $0.id == conversation }) { return Target(p) }
+        return nil
+    }
+
+    func profile(_ label: String) -> ProfileInfo? { state?.profile(label) }
+
+    /// ⌘J: select the next conversation that needs you (cycles).
+    func selectNextNeedingYou() {
+        let tags = chatsNeedingYou.map { "chat:\($0.id)" } + waiting.map { "conv:\($0.conversation)" }
+        guard !tags.isEmpty else { return }
+        if let cur = selection, let i = tags.firstIndex(of: cur) {
+            selection = tags[(i + 1) % tags.count]
+        } else {
+            selection = tags[0]
+        }
+    }
+
+    func forget(_ p: ParkedSession) {
+        if demo { parked.removeAll { $0.id == p.id }; return }
+        known[p.id] = nil
+        saveKnown()
+        recomputeParked()
+    }
+
+    // MARK: stopped background work
+
+    /// Remembers sessions so that, once one ends (stopped in the background or
+    /// /exit in a terminal), it can still be continued from the app. Sessions
+    /// in temp folders (short-lived tool runs) are ignored.
+    private func trackBackground(_ sessions: [Session]) {
+        var changed = false
+        let tracked = sessions.filter { !Self.isTemp($0.cwd) && !$0.sessionId.isEmpty }
+        let live = Set(tracked.map(\.conversation)).union(chats.filter(\.isAlive).compactMap(\.conversation))
+        for s in tracked {
+            let entry = ParkedSession(profile: s.profile, realm: s.realm, sessionId: s.sessionId, name: s.title, cwd: s.cwd, stoppedAt: nil,
+                                      configDir: state?.profile(s.profile)?.configDir ?? profile(s.profile)?.configDir)
+            if known[s.conversation] != entry { known[s.conversation] = entry; changed = true }
+        }
+        let now = Date()
+        for (k, p) in known {
+            if !live.contains(k) && p.stoppedAt == nil {
+                var q = p
+                q.stoppedAt = now
+                known[k] = q
+                changed = true
+            } else if let t = p.stoppedAt, now.timeIntervalSince(t) > Self.keepSeconds {
+                known[k] = nil
+                changed = true
+            }
+        }
+        // keep at most 20 ended entries
+        let ended = known.values.filter { $0.stoppedAt != nil }.sorted { ($0.stoppedAt ?? .distantPast) > ($1.stoppedAt ?? .distantPast) }
+        for p in ended.dropFirst(20) { known[p.id] = nil; changed = true }
+        if changed { saveKnown() }
+        recomputeParked()
+    }
+
+    private static func isTemp(_ path: String) -> Bool {
+        let tmp = (NSTemporaryDirectory() as NSString).resolvingSymlinksInPath
+        return ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", tmp].contains { path.hasPrefix($0) }
+    }
+
+    private func recomputeParked() {
+        let alive = Set(chats.filter(\.isAlive).compactMap(\.conversation))
+        parked = known.values.filter { $0.stoppedAt != nil && !alive.contains($0.id) }
+            .sorted { ($0.stoppedAt ?? .distantPast) > ($1.stoppedAt ?? .distantPast) }
+    }
+
+    private func remember(_ c: ChatSession) {
+        guard !demo, let sid = c.sessionId, let conv = c.conversation else { return }
+        known[conv] = ParkedSession(profile: c.profile.label, realm: c.realm, sessionId: sid, name: c.title, cwd: c.cwd, stoppedAt: nil,
+                                    configDir: c.profile.configDir)
+        saveKnown()
+    }
+
+    private func saveKnown() {
+        if let data = try? JSONEncoder().encode(Array(known.values)) {
+            UserDefaults.standard.set(data, forKey: Self.knownKey)
+        }
+    }
+
+    // MARK: notifications
+
+    private var canNotify: Bool { Bundle.main.bundleIdentifier != nil && !demo }
+
+    private func notifyTransitions(_ sessions: [Session]) {
+        let now = Dictionary(sessions.map { ($0.conversation, $0.status) }, uniquingKeysWith: { a, _ in a })
+        defer { lastStatus = now }
+        // the first snapshot only sets the baseline: no burst of alerts at launch
+        guard let before = lastStatus, notifyOnWaiting, canNotify else { return }
+        for s in sessions where s.isWaiting && before[s.conversation] != "waiting" {
+            let c = UNMutableNotificationContent()
+            c.title = "\(s.title) 在等你"
+            c.body = [state?.realmLabel(s.realm) ?? s.realm, s.profile, s.statusDetail].filter { !$0.isEmpty }.joined(separator: " · ")
+            c.sound = .default
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: "waiting-\(s.conversation)-\(s.statusSince)", content: c, trigger: nil))
+        }
+    }
+
+    // MARK: settings
+
+    var launchAtLogin: Bool {
+        get { SMAppService.mainApp.status == .enabled }
+        set {
+            do {
+                if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                self.error = "無法設定登入時開啟：\(error.localizedDescription)"
+            }
+            objectWillChange.send()
+        }
+    }
+}

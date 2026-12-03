@@ -4,6 +4,7 @@
   wd serve [--port N]             run this machine's hub web server (127.0.0.1)
   wd rpc                          hub side of the ssh transport (stdin -> stdout)
   wd status                       sessions as seen by the hub, in the terminal
+  wd sessions [--json]            this machine's sessions, read locally (no hub)
   wd exp new|close ...            record an experiment's intent and outcome
   wd item new|note|set|link|show|list ...
   wd config                       print the effective configuration
@@ -118,6 +119,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("config", help="print effective config")
     st = sub.add_parser("status", parents=[common], help="sessions in the terminal")
     st.add_argument("--all", action="store_true", help="include ended sessions")
+    ls = sub.add_parser("sessions", help="this machine's sessions, read locally (no hub)")
+    ls.add_argument("--json", action="store_true", help="JSON with profiles, trusted folders and sessions")
+    ls.add_argument("--watch", action="store_true", help="keep running: a JSON line per change (implies --json); exits when stdin closes")
+    ls.add_argument("--interval", type=float, default=5.0, help="seconds between reads with --watch (default 5)")
 
     px = sub.add_parser("pixel", help="optional pixel-agents office for all realms").add_subparsers(dest="sub", required=True)
     pxs = px.add_parser("setup", help="write a one-room-per-machine layout and a launchd job for pixel-agents")
@@ -241,6 +246,18 @@ def dispatch(cfg: cfgmod.Config, args) -> int:
         return 0
     if args.cmd == "status":
         return cmd_status(cfg, args)
+    if args.cmd == "sessions":
+        from wd.local import local_state, watch
+
+        if args.watch:
+            return watch(cfg, max(1.0, args.interval))
+        state = local_state(cfg)
+        if args.json:
+            print(json.dumps(state, ensure_ascii=False))
+        else:
+            for s in state["sessions"]:
+                print(f"{s['status']:8} {s['profile']:10} {s['kind']:12} {s.get('name', '')[:28]:28} {s.get('cwd', '')}")
+        return 0
     if args.cmd == "opener":
         from wd import opener
 

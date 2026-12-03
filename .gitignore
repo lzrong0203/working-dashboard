@@ -15,3 +15,6 @@ local/
 config.toml
 !examples/*.toml
 .env
+
+# Swift build output
+.build/

@@ -1,0 +1,413 @@
+import AppKit
+import Foundation
+
+struct RunResult {
+    var status: Int32
+    var out: String
+    var err: String
+    var ok: Bool { status == 0 }
+    var text: String {
+        [out, err].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+}
+
+struct SBError: LocalizedError {
+    var message: String
+    init(_ m: String) { message = m }
+    var errorDescription: String? { message }
+}
+
+private final class Buffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    func append(_ d: Data) { lock.lock(); data.append(d); lock.unlock() }
+    var string: String { lock.lock(); defer { lock.unlock() }; return String(decoding: data, as: UTF8.self) }
+}
+
+/// Runs `wd` and `claude` the way a terminal would, without a shell in between.
+///
+/// Nothing listens on a port: every action is a local child process started by
+/// the logged-in user. Commands always get an argument array, never a shell
+/// string, so prompts and folder names can't be interpreted as shell syntax.
+enum Runner {
+    /// PATH and tool locations from the user's login shell (apps launched from
+    /// Finder don't get ~/.local/bin and friends). Each value is tagged, so
+    /// shell start-up noise or a missing tool can't shift one into another.
+    static let toolchain: (path: String, wd: String?, claude: String?) = {
+        let fallback = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
+        let script = #"printf 'SB_PATH=%s\n' "$PATH"; printf 'SB_WD=%s\n' "$(command -v wd)"; printf 'SB_CLAUDE=%s\n' "$(command -v claude)""#
+        let r = runSync(shell, ["-lc", script], env: baseEnv(path: fallback), timeout: 15)
+        var found: [String: String] = [:]
+        for line in r.out.split(separator: "\n") {
+            for tag in ["SB_PATH", "SB_WD", "SB_CLAUDE"] where line.hasPrefix(tag + "=") {
+                found[tag] = String(line.dropFirst(tag.count + 1))
+            }
+        }
+        func tool(_ tag: String, _ name: String) -> String? {
+            if let p = found[tag], p.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: p) { return p }
+            let guess = "\(NSHomeDirectory())/.local/bin/\(name)"
+            return FileManager.default.isExecutableFile(atPath: guess) ? guess : nil
+        }
+        let path = found["SB_PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? fallback
+        return (path, tool("SB_WD", "wd"), tool("SB_CLAUDE", "claude"))
+    }()
+
+    /// The app's own environment minus anything that would tie a child to the
+    /// wrong session or realm: CLAUDE*/ANTHROPIC* (if the app was started from
+    /// inside a Claude Code session) and WD_REALM (it outranks CLAUDE_CONFIG_DIR
+    /// when wd picks a realm).
+    static func baseEnv(path: String) -> [String: String] {
+        var env = ProcessInfo.processInfo.environment.filter { k, _ in
+            !k.hasPrefix("CLAUDE") && !k.hasPrefix("ANTHROPIC") && k != "WD_REALM" && k != "CODEX_SANDBOX"
+        }
+        env["PATH"] = path
+        return env
+    }
+
+    static func env(for profile: ProfileInfo) -> [String: String] {
+        var env = baseEnv(path: toolchain.path)
+        if let dir = profile.launchConfigDir { env["CLAUDE_CONFIG_DIR"] = dir }
+        env["WD_REALM"] = profile.realm
+        return env
+    }
+
+    /// Runs a child and waits for it to *exit* (bounded by `timeout`). Output is
+    /// collected while it runs; a grandchild that keeps the pipes open (e.g. the
+    /// background service `claude --bg` may start) can't make us wait.
+    static func runSync(_ exe: String, _ args: [String], cwd: String? = nil, env: [String: String], timeout: TimeInterval = 60) -> RunResult {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        p.environment = env
+        if let cwd { p.currentDirectoryURL = URL(fileURLWithPath: cwd) }
+        let outPipe = Pipe(), errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        p.standardInput = FileHandle.nullDevice
+        let out = Buffer(), err = Buffer()
+        let eof = DispatchGroup()
+        for (pipe, buf) in [(outPipe, out), (errPipe, err)] {
+            eof.enter()
+            pipe.fileHandleForReading.readabilityHandler = { h in
+                let d = h.availableData
+                if d.isEmpty { h.readabilityHandler = nil; eof.leave() } else { buf.append(d) }
+            }
+        }
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
+        do { try p.run() } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return RunResult(status: -1, out: "", err: "無法執行 \(exe)：\(error.localizedDescription)")
+        }
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            if exited.wait(timeout: .now() + 2) == .timedOut {
+                kill(p.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2)
+            }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return RunResult(status: -2, out: out.string, err: "逾時（\(Int(timeout)) 秒）")
+        }
+        _ = eof.wait(timeout: .now() + 0.5)  // let the last chunks arrive
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        return RunResult(status: p.terminationStatus, out: out.string, err: err.string)
+    }
+
+    static func run(_ exe: String, _ args: [String], cwd: String? = nil, env: [String: String], timeout: TimeInterval = 60) async -> RunResult {
+        await Task.detached { runSync(exe, args, cwd: cwd, env: env, timeout: timeout) }.value
+    }
+
+    static func claude(_ args: [String], cwd: String? = nil, profile: ProfileInfo, timeout: TimeInterval = 60) async -> RunResult {
+        guard let exe = toolchain.claude else {
+            return RunResult(status: -1, out: "", err: "找不到 claude。請先安裝 Claude Code，並確認在終端機打 claude 能開。")
+        }
+        return await run(exe, args, cwd: cwd, env: env(for: profile), timeout: timeout)
+    }
+
+    // MARK: background sessions
+
+    /// `id` is the background job id (`claude stop/attach` take it); interactive rows may have none.
+    struct Agent { var id: String?; var sessionId: String; var status: String; var kind: String }
+
+    /// `claude agents --json`: running sessions (and, with `all`, finished background ones).
+    static func agents(_ profile: ProfileInfo, all: Bool) async -> [Agent]? {
+        let r = await claude(["agents", "--json"] + (all ? ["--all"] : []), profile: profile, timeout: 20)
+        guard r.ok, let arr = try? JSONSerialization.jsonObject(with: Data(r.out.utf8)) as? [[String: Any]] else { return nil }
+        return arr.compactMap { a in
+            guard let sid = a["sessionId"] as? String else { return nil }
+            return Agent(id: a["id"] as? String, sessionId: sid, status: a["status"] as? String ?? "", kind: a["kind"] as? String ?? "")
+        }
+    }
+
+    /// Starts a background session; returns its short id.
+    static func dispatch(profile: ProfileInfo, folder: String, name: String, prompt: String, remoteControl: Bool) async -> Result<String, Error> {
+        var args = ["--bg", "--name", name]
+        if remoteControl { args += ["--remote-control", name] }
+        args += ["--", prompt]
+        let res = parseBackgrounded(await claude(args, cwd: folder, profile: profile))
+        Log.write("dispatch profile=\(profile.label) folder=\(folder) name=\(name) remote_control=\(remoteControl) -> \(Log.outcome(res))")
+        return res
+    }
+
+    /// Stops the conversation if it is running and confirms it is gone. Refuses
+    /// to stop busy work unless `force` (an explicit 停止).
+    static func ensureStopped(_ t: Target, profile: ProfileInfo, force: Bool) async -> Result<Void, Error> {
+        guard let running = await agents(profile, all: false) else {
+            return .failure(SBError("查不到它現在的狀態，所以沒有動作。"))
+        }
+        guard let a = running.first(where: { $0.sessionId == t.sessionId }) else { return .success(()) }
+        if !["background", "bg"].contains(a.kind) {
+            return .failure(SBError("它正在終端機裡執行，總機不會去停它。請用「分出一份接著聊」，或先在那邊 /exit。"))
+        }
+        // without an explicit 停止, only stop work from a known resting state
+        if !force && !["idle", "waiting"].contains(a.status) {
+            return .failure(SBError("它正在工作（\(a.status)）。等它停下來再接手，或先按「停止」。"))
+        }
+        guard let jobId = a.id else { return .failure(SBError("查不到它的背景工作編號，所以沒有動作。")) }
+        let r = await claude(["stop", jobId], cwd: t.cwd, profile: profile)
+        if !r.ok { return .failure(SBError("停不下來：\(r.text.prefix(200))")) }
+        for _ in 0..<12 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if let now = await agents(profile, all: false), !now.contains(where: { $0.sessionId == t.sessionId }) {
+                return .success(())
+            }
+        }
+        return .failure(SBError("它還沒停下來，所以沒有送出（避免開出一份副本）。"))
+    }
+
+    /// Follow-up: make sure it isn't running, then wake it with the new prompt.
+    /// No other flags -- with flags, `claude --resume` forks a copy.
+    static func followUp(_ t: Target, profile: ProfileInfo, prompt: String) async -> Result<String, Error> {
+        let res: Result<String, Error>
+        switch await ensureStopped(t, profile: profile, force: false) {
+        case .failure(let e): res = .failure(e)
+        case .success: res = parseBackgrounded(await claude(["--bg", "--resume", t.sessionId, "--", prompt], cwd: t.cwd, profile: profile))
+        }
+        Log.write("follow-up profile=\(profile.label) session=\(t.sessionId) -> \(Log.outcome(res))")
+        return res
+    }
+
+    static func stop(_ t: Target, profile: ProfileInfo) async -> Result<String, Error> {
+        let res: Result<String, Error>
+        switch await ensureStopped(t, profile: profile, force: true) {
+        case .failure(let e): res = .failure(e)
+        case .success: res = .success(String(t.sessionId.prefix(8)))
+        }
+        Log.write("stop profile=\(profile.label) session=\(t.sessionId) -> \(Log.outcome(res))")
+        return res
+    }
+
+    /// `claude attach` in a new Terminal window, via a throwaway .command file
+    /// (no Apple Events, so no automation permission is needed).
+    static func attachInTerminal(_ t: Target, profile: ProfileInfo) async -> Result<String, Error> {
+        guard let claudeExe = toolchain.claude else { return .failure(SBError("找不到 claude。")) }
+        let id = await agents(profile, all: true)?.first(where: { $0.sessionId == t.sessionId })?.id ?? String(t.sessionId.prefix(8))
+        if let want = t.configDir, want != profile.configDir { return .failure(SBError("帳號設定變了，無法確認是同一個帳號。")) }
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Switchboard", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("attach-\(id).command")
+        let cfg = profile.launchConfigDir.map { "export CLAUDE_CONFIG_DIR=\(shq($0))" } ?? "unset CLAUDE_CONFIG_DIR"
+        let script = """
+        #!/bin/zsh -l
+        rm -f -- \(shq(file.path))
+        cd -- \(shq(t.cwd)) || exit 1
+        # shell start-up files may set account variables again: clear them here
+        unset -m 'CLAUDE*' 'ANTHROPIC*' 2>/dev/null
+        \(cfg)
+        export WD_REALM=\(shq(profile.realm))
+        exec \(shq(claudeExe)) attach \(shq(id))
+
+        """
+        do {
+            try script.write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        } catch {
+            return .failure(error)
+        }
+        let r = await run("/usr/bin/open", ["-a", "Terminal", file.path], env: baseEnv(path: toolchain.path))
+        Log.write("attach profile=\(profile.label) id=\(id) -> \(r.ok ? "ok" : "failed")")
+        return r.ok ? .success(id) : .failure(SBError(r.text))
+    }
+
+    /// Brings the Terminal tab a session runs in to the front, so you can type
+    /// to it yourself. Only selects the tab; never types anything.
+    static func focusTerminal(pid: Int) async -> Result<String, Error> {
+        let ps = await run("/bin/ps", ["-o", "tty=", "-p", String(pid)], env: baseEnv(path: toolchain.path), timeout: 5)
+        let tty = ps.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ps.ok, !tty.isEmpty, tty != "??" else { return .failure(SBError("它不在終端機裡（可能是背景 session）。")) }
+        let script = """
+        on run argv
+          set target to item 1 of argv
+          tell application "Terminal"
+            repeat with w in windows
+              repeat with t in tabs of w
+                if tty of t is target then
+                  set selected of t to true
+                  set index of w to 1
+                  activate
+                  return "ok"
+                end if
+              end repeat
+            end repeat
+          end tell
+          return "missing"
+        end run
+        """
+        let r = await run("/usr/bin/osascript", ["-e", script, "/dev/\(tty)"], env: baseEnv(path: toolchain.path), timeout: 10)
+        if r.ok && r.out.contains("ok") { return .success(tty) }
+        if r.out.contains("missing") { return .failure(SBError("在 Terminal 裡找不到它的分頁（\(tty)），可能開在別的終端機程式。")) }
+        return .failure(SBError(r.text.contains("-1743") ? "macOS 沒有允許總機控制 Terminal。到「系統設定 › 隱私權與安全性 › 自動化」打開。" : String(r.text.prefix(200))))
+    }
+
+    /// Opens the session's Remote Control page in the browser profile set for
+    /// its realm ([view] browser + browser_profiles, as wd's opener does).
+    /// Returns an error message, or nil when it opened. A realm with a browser
+    /// profile never falls back to the default browser (that could put a work
+    /// session into a personal browser).
+    @discardableResult
+    static func openRemoteControl(bridge: String, realm: String, state: LocalState) -> String? {
+        guard !bridge.isEmpty, let url = URL(string: "https://claude.ai/code/\(bridge)") else { return "沒有 Remote Control 連結。" }
+        if let bp = state.browserProfiles[realm], !bp.isEmpty {
+            let r = runSync("/usr/bin/open", ["-na", state.browser, "--args", "--profile-directory=\(bp)", url.absoluteString],
+                            env: baseEnv(path: toolchain.path), timeout: 10)
+            return r.ok ? nil : "打不開 \(state.browser) 的「\(bp)」設定檔：\(r.text.prefix(160))"
+        }
+        NSWorkspace.shared.open(url)
+        return nil
+    }
+
+    static func parseBackgrounded(_ r: RunResult) -> Result<String, Error> {
+        let text = r.text
+        if let m = text.range(of: #"backgrounded · [0-9a-f]{6,}"#, options: .regularExpression) {
+            return .success(String(text[m].split(separator: "·").last ?? "").trimmingCharacters(in: .whitespaces))
+        }
+        if text.contains("Workspace not trusted") {
+            return .failure(SBError("這個帳號還沒信任這個資料夾。請先在終端機進到那個資料夾、用這個帳號開一次 claude，按「信任」後再送。"))
+        }
+        return .failure(SBError(text.isEmpty ? "claude 沒有回應（代碼 \(r.status)）" : String(text.prefix(400))))
+    }
+
+    static func shq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+}
+
+/// Keeps one `wd sessions --watch` child running and hands every state line to
+/// the store. A newline on its stdin asks for an immediate re-read; the child
+/// exits on its own when our end of the pipe closes (e.g. the app quits).
+@MainActor
+final class Watcher {
+    var onState: (LocalState) -> Void = { _ in }
+    var onError: (String) -> Void = { _ in }
+    private var proc: Process?
+    private var input: FileHandle?
+    private var buffer = Data()
+    private var errTail = ""
+    private var backoff: TimeInterval = 2
+
+    func start() {
+        guard proc == nil else { return }
+        guard let wd = Runner.toolchain.wd else {
+            onError("找不到 wd。請先安裝 working-dashboard（README 有步驟），再重新打開總機。")
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: wd)
+        p.arguments = ["sessions", "--watch", "--interval", "5"]
+        p.environment = Runner.baseEnv(path: Runner.toolchain.path)
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        outPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            Task { @MainActor in self?.consume(d) }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            Task { @MainActor in self?.errTail = String(String(decoding: d, as: UTF8.self).suffix(400)) }
+        }
+        p.terminationHandler = { [weak self] p in
+            let code = p.terminationStatus
+            Task { @MainActor in self?.exited(code) }
+        }
+        do {
+            try p.run()
+            proc = p
+            input = inPipe.fileHandleForWriting
+        } catch {
+            onError("無法啟動 wd：\(error.localizedDescription)")
+        }
+    }
+
+    func poke() {
+        guard let input else { start(); return }
+        try? input.write(contentsOf: Data("\n".utf8))
+    }
+
+    private func consume(_ d: Data) {
+        buffer.append(d)
+        let dec = JSONDecoder()
+        dec.keyDecodingStrategy = .convertFromSnakeCase
+        while let nl = buffer.firstIndex(of: 0x0A) {
+            let line = buffer.subdata(in: buffer.startIndex..<nl)
+            buffer.removeSubrange(buffer.startIndex...nl)
+            guard !line.isEmpty else { continue }
+            do {
+                onState(try dec.decode(LocalState.self, from: line))
+                backoff = 2
+            } catch {
+                onError("看不懂 wd 的輸出：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func exited(_ code: Int32) {
+        proc = nil
+        input = nil
+        buffer.removeAll()
+        let detail = errTail.trimmingCharacters(in: .whitespacesAndNewlines)
+        onError("wd 停止了（代碼 \(code)）\(detail.isEmpty ? "" : "：\(detail)")。\(Int(backoff)) 秒後重試。")
+        Log.write("watcher exited code=\(code) \(detail.prefix(200))")
+        let wait = backoff
+        backoff = min(backoff * 2, 60)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            self.start()
+        }
+    }
+}
+
+/// Action log at ~/Library/Logs/Switchboard.log: what was started where, and
+/// how it went. Prompt text is never written (work prompts stay out of files).
+enum Log {
+    static let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("Logs/Switchboard.log")
+    private static let queue = DispatchQueue(label: "switchboard.log")
+
+    static func write(_ s: String) {
+        let line = ISO8601DateFormatter().string(from: Date()) + " " + s.replacingOccurrences(of: "\n", with: " ⏎ ") + "\n"
+        queue.async {
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let h = try? FileHandle(forWritingTo: url) {
+                h.seekToEndOfFile()
+                h.write(Data(line.utf8))
+                try? h.close()
+            } else {
+                try? Data(line.utf8).write(to: url)
+            }
+        }
+    }
+
+    static func outcome<T>(_ r: Result<T, Error>) -> String {
+        switch r {
+        case .success(let v): return "ok \(v)"
+        case .failure(let e): return "failed: \(e.localizedDescription.prefix(200))"
+        }
+    }
+}

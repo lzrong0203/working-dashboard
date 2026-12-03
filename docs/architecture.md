@@ -264,6 +264,14 @@ never writes it.
   which blocks DNS rebinding. CORS is allowed only between loopback origins, for
   the realm merge.
 - A hub refuses requests addressed to a different realm.
+- The board stays read-only for sessions: nothing on a hub can start or steer a
+  Claude session. Starting and talking to work is local: the macOS app
+  (`macos/`) runs `claude` as the logged-in user, either as a background
+  session (`claude --bg`) or as an in-app conversation in stream-json mode
+  (`--permission-prompt-tool stdio`, so permission requests come back to the
+  app as `can_use_tool` control requests). It reads `wd sessions --watch` (this
+  machine's sessions, no hub involved), opens no port, passes prompts as
+  argument arrays or JSON on stdin, and never types into terminal sessions.
 - Hub processes are meant to run at low priority with hard caps; see
   `deploy/systemd/wd-hub.service` (`Nice=19`, `CPUQuota`, `MemoryMax`,
   `IOSchedulingClass=idle`).

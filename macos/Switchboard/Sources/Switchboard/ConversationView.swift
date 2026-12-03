@@ -1,0 +1,464 @@
+import SwiftUI
+
+/// The conversation: a document-style transcript, collapsed tool calls, and a
+/// permission (or question) card pinned above the composer.
+struct ConversationView: View {
+    @ObservedObject var chat: ChatSession
+    @EnvironmentObject var store: Store
+    @FocusState private var composerFocused: Bool
+    @State private var reconnectNote: String?
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ConversationHeader(title: chat.title, realm: chat.realm, profile: chat.profile.label, cwd: chat.cwd,
+                               status: chat.phase.key, statusText: chat.phase.text) {
+                if chat.phase == .working {
+                    Button { chat.interrupt() } label: { Label("停止這一輪", systemImage: "stop.fill") }
+                        .keyboardShortcut(".", modifiers: .command)
+                        .help("中斷 Claude 正在做的事，對話保留（⌘.）")
+                }
+                Menu {
+                    Button("結束並從清單移除") { store.closeChat(chat) }
+                } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .accessibilityLabel("更多")
+            }
+            Divider()
+            MessageList(items: chat.items, streaming: chat.streaming, working: chat.phase == .working)
+            if let p = chat.permission {
+                Group {
+                    if p.rawTool == "AskUserQuestion" || p.tool == "AskUserQuestion" {
+                        QuestionCard(permission: p, realm: chat.realm, answer: { chat.answerQuestions(id: p.id, $0) },
+                                     skip: { chat.answer(id: p.id, allow: false, reason: "使用者沒有回答，請照你的判斷繼續或換個方式問。") })
+                    } else {
+                        PermissionCard(permission: p, realm: chat.realm,
+                                       allow: { chat.answer(id: p.id, allow: true) },
+                                       allowAlways: p.sessionSuggestions == nil ? nil : { chat.answer(id: p.id, allow: true, always: true) },
+                                       deny: { chat.answer(id: p.id, allow: false, reason: $0) })
+                    }
+                }
+                .padding([.horizontal, .top], 12)
+                .id(p.id)
+            }
+            composer
+        }
+        .onAppear {
+            chat.unread = false
+            composerFocused = true
+        }
+    }
+
+    @ViewBuilder private var composer: some View {
+        if case .ended(let why) = chat.phase {
+            HStack {
+                Text(why).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                Spacer()
+                if let note = reconnectNote { Text(note).font(.caption).foregroundStyle(.red) }
+                Button("重新接上") {
+                    // through the same checks as any takeover (trust, account, not running elsewhere)
+                    guard let sid = chat.sessionId else { return }
+                    let t = Target(profile: chat.profile.label, realm: chat.realm, sessionId: sid, title: chat.title, cwd: chat.cwd,
+                                   status: "stopped", recap: "", configDir: chat.profile.configDir)
+                    Task { if case .failure(let e) = await store.takeOver(t, fork: false) { reconnectNote = e.localizedDescription } }
+                }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(chat.sessionId == nil)
+            }
+            .padding(12)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 4) {
+                    Image(systemName: realmSymbol(chat.realm)).foregroundStyle(realmColor(chat.realm))
+                    Text("傳給 \(store.state?.realmLabel(chat.realm) ?? chat.realm) · \(chat.profile.label) · \((chat.cwd as NSString).lastPathComponent)")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                HStack(alignment: .bottom, spacing: 8) {
+                    PromptEditor(text: $chat.draft,
+                                 placeholder: chat.permission != nil ? "先處理上面的請求" : "跟 Claude 說…（⌘↩ 送出）",
+                                 minHeight: 44, focused: $composerFocused, tint: realmColor(chat.realm))
+                        .frame(height: 76)
+                        .disabled(chat.permission != nil)
+                    Button { submit() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(canSend ? realmColor(chat.realm) : Color.secondary.opacity(0.4))
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(!canSend)
+                        .help(chat.phase == .working ? "Claude 還在工作，等這一輪結束再送" : "送出（⌘↩）")
+                        .accessibilityLabel("送出到\(store.state?.realmLabel(chat.realm) ?? chat.realm)")
+                }
+            }
+            .padding(12)
+        }
+    }
+
+    private var canSend: Bool {
+        chat.permission == nil && chat.phase != .working && !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func submit() {
+        guard canSend else { return }
+        chat.send(chat.draft)
+        chat.draft = ""
+    }
+}
+
+struct ConversationHeader<Actions: View>: View {
+    let title: String
+    let realm: String
+    let profile: String
+    let cwd: String
+    let status: String
+    let statusText: String
+    @ViewBuilder var actions: Actions
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        HStack(spacing: 10) {
+            RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.headline).lineLimit(1)
+                Text("\(profile) · \((cwd as NSString).abbreviatingWithTildeInPath)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .help(cwd)
+            }
+            Spacer()
+            HStack(spacing: 4) {
+                StatusGlyph(status: status)
+                Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            actions
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(realmColor(realm).opacity(0.08))
+        .overlay(alignment: .bottom) { Rectangle().fill(realmColor(realm)).frame(height: 2) }
+    }
+}
+
+struct MessageList: View {
+    let items: [ChatItem]
+    var streaming: String = ""
+    var working: Bool = false
+    @State private var atBottom = true
+
+    var body: some View {
+        let results = Dictionary(items.filter { $0.kind == .toolResult }.map { ($0.tool, $0) }, uniquingKeysWith: { a, _ in a })
+        let toolIds = Set(items.filter { $0.kind == .toolUse }.map(\.id))
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if items.isEmpty && streaming.isEmpty && !working {
+                        Text("還沒有對話內容。").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 40)
+                    }
+                    ForEach(items) { item in
+                        if item.kind == .toolResult && toolIds.contains(item.tool) {
+                            EmptyView()  // shown inside its tool call
+                        } else {
+                            ItemRow(item: item, result: item.kind == .toolUse ? results[item.id] : nil)
+                        }
+                    }
+                    if !streaming.isEmpty {
+                        AssistantText(text: streaming).opacity(0.85)
+                    } else if working {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Claude 正在工作…").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(16)
+                .textSelection(.enabled)
+            }
+            // follow new output only while you're at the bottom; scrolled up, show a jump button
+            .onScrollGeometryChange(for: Bool.self) { g in
+                g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 40
+            } action: { _, now in
+                atBottom = now
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    Button { proxy.scrollTo("bottom", anchor: .bottom) } label: { Label("新訊息", systemImage: "arrow.down") }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .padding(12)
+                }
+            }
+            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            .onChange(of: items.count) { if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: streaming.count / 200) { if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+        }
+    }
+}
+
+struct ItemRow: View {
+    let item: ChatItem
+    var result: ChatItem?
+
+    var body: some View {
+        switch item.kind {
+        case .user:
+            VStack(alignment: .leading, spacing: 4) {
+                Text("你").font(.caption.bold()).foregroundStyle(.secondary)
+                Text(item.text)
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.10)))
+            .accessibilityElement(children: .combine)
+        case .assistant:
+            AssistantText(text: item.text)
+        case .toolUse:
+            ToolRow(item: item, result: result)
+        case .toolResult:
+            ToolRow(item: ChatItem(id: item.id, kind: .toolUse, text: "工具結果", tool: ""), result: item)
+        case .notice:
+            Text(item.text).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+        case .error:
+            Label(item.text, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.red)
+        }
+    }
+}
+
+struct AssistantText: View {
+    let text: String
+
+    var body: some View {
+        Text(markdown(text)).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func markdown(_ s: String) -> AttributedString {
+        (try? AttributedString(markdown: s, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(s)
+    }
+}
+
+struct ToolRow: View {
+    let item: ChatItem
+    var result: ChatItem?
+    @State private var open: Bool
+
+    init(item: ChatItem, result: ChatItem?) {
+        self.item = item
+        self.result = result
+        // failures start expanded: they're what you need to see
+        _open = State(initialValue: result?.isError == true)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { open.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2).frame(width: 10)
+                    Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
+                    Text(item.text).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    if result?.isError == true {
+                        Label("失敗", systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(item.tool) 工具：\(item.text)\(result?.isError == true ? "，失敗" : "")，\(open ? "收合" : "展開")")
+            if open {
+                VStack(alignment: .leading, spacing: 6) {
+                    if !item.detail.isEmpty { CodeBlock(text: item.detail) }
+                    if let r = result, !r.text.isEmpty { CodeBlock(text: r.text, error: r.isError) }
+                }
+                .padding(.leading, 22)
+            }
+        }
+    }
+
+    private var icon: String {
+        switch item.tool {
+        case "Bash": return "terminal"
+        case "Read": return "doc.text"
+        case "Write", "Edit", "MultiEdit": return "pencil"
+        case "Grep", "Glob": return "magnifyingglass"
+        case "WebFetch", "WebSearch": return "globe"
+        case "Agent", "Task": return "person.2"
+        default: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+struct CodeBlock: View {
+    let text: String
+    var error = false
+    @State private var all = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollView(.horizontal) {
+                Text(all || text.count <= 3000 ? text : String(text.prefix(3000)) + "\n…")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(error ? .red : .primary)
+                    .padding(8)
+            }
+            .frame(maxHeight: all ? 420 : nil)
+            if text.count > 3000 {
+                Button(all ? "收起" : "顯示全部（\(text.count) 字）") { all.toggle() }.buttonStyle(.link).font(.caption).padding([.leading, .bottom], 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
+    }
+}
+
+/// Permission request. Guarded against approving by accident: no Return
+/// shortcut on 允許, and the buttons arm only after the card has been visible
+/// for a moment (a click that just focuses the window can't approve).
+struct PermissionCard: View {
+    let permission: ChatSession.Permission
+    let realm: String
+    let allow: () -> Void
+    let allowAlways: (() -> Void)?
+    let deny: (String) -> Void
+    @EnvironmentObject var store: Store
+    @State private var armed = false
+    @State private var reason = ""
+    @State private var showDetail = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text("需要你允許：\(permission.tool)").font(.headline)
+                RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm, compact: true)
+                Spacer()
+                if !permission.detail.isEmpty {
+                    Button(showDetail ? "收起細節" : "看細節") { showDetail.toggle() }.buttonStyle(.link).font(.caption)
+                }
+            }
+            Text(permission.summary).font(.callout)
+            if let command {
+                CodeBlock(text: command)  // the exact command, never truncated away
+            }
+            if showDetail {
+                CodeBlock(text: permission.detail)  // every field that "允許" will approve
+            }
+            HStack(spacing: 8) {
+                TextField("拒絕的理由（選填，會轉告 Claude）", text: $reason)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 260)
+                Button("拒絕") { deny(reason) }
+                Spacer()
+                if let allowAlways {
+                    Button("這段對話都允許", action: allowAlways)
+                        .help("同類動作在這段對話裡不再詢問")
+                }
+                Button("允許一次", action: allow)
+                    .buttonStyle(.borderedProminent)
+                    .tint(realmColor(realm))
+            }
+            .disabled(!armed)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.10)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.orange.opacity(0.6)))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("權限請求：\(permission.summary)")
+        .task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            armed = true
+        }
+    }
+
+    private var command: String? {
+        guard permission.rawTool == "Bash" || permission.tool == "Bash", let c = permission.input["command"] as? String, !c.isEmpty else { return nil }
+        return c
+    }
+}
+
+/// Claude asking you something (AskUserQuestion): native choices instead of allow/deny.
+struct QuestionCard: View {
+    let permission: ChatSession.Permission
+    let realm: String
+    let answer: ([String: String]) -> Void
+    let skip: () -> Void
+    @State private var picks: [String: Set<String>] = [:]
+    @State private var other: [String: String] = [:]
+
+    private struct Q: Identifiable {
+        var id: String { text }
+        var text: String
+        var multi: Bool
+        var options: [(label: String, note: String)]
+    }
+
+    private var questions: [Q] {
+        (permission.input["questions"] as? [[String: Any]] ?? []).map { q in
+            Q(text: q["question"] as? String ?? "",
+              multi: q["multiSelect"] as? Bool ?? false,
+              options: (q["options"] as? [[String: Any]] ?? []).map { ($0["label"] as? String ?? "", $0["description"] as? String ?? "") })
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Claude 想問你", systemImage: "questionmark.bubble.fill").font(.headline).foregroundStyle(realmColor(realm))
+            ForEach(questions) { q in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(q.text).font(.callout.bold())
+                    ForEach(q.options, id: \.label) { o in
+                        let on = picks[q.text, default: []].contains(o.label)
+                        Button { toggle(q, o.label) } label: {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: on ? (q.multi ? "checkmark.square.fill" : "largecircle.fill.circle") : (q.multi ? "square" : "circle"))
+                                    .foregroundStyle(on ? realmColor(realm) : .secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(o.label)
+                                    if !o.note.isEmpty { Text(o.note).font(.caption).foregroundStyle(.secondary) }
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                    }
+                    TextField("其他（自己寫）", text: Binding(get: { other[q.text, default: ""] }, set: { v in
+                        other[q.text] = v
+                        if !q.multi && !v.isEmpty { picks[q.text] = [] }  // single choice: typed answer replaces the pick
+                    }))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: 360)
+                }
+            }
+            HStack {
+                Button("不回答", action: skip)
+                Spacer()
+                Button("送出回答") { answer(collected) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(realmColor(realm))
+                    .disabled(questions.contains { (collected[$0.text] ?? "").isEmpty })
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10).fill(realmColor(realm).opacity(0.08)))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(realmColor(realm).opacity(0.5)))
+    }
+
+    private var collected: [String: String] {
+        var out: [String: String] = [:]
+        for q in questions {
+            var labels = q.options.map(\.label).filter { picks[q.text, default: []].contains($0) }
+            let typed = other[q.text, default: ""].trimmingCharacters(in: .whitespaces)
+            if !typed.isEmpty { labels.append(typed) }
+            out[q.text] = labels.joined(separator: ", ")
+        }
+        return out
+    }
+
+    private func toggle(_ q: Q, _ label: String) {
+        var set = picks[q.text, default: []]
+        if q.multi {
+            if set.contains(label) { set.remove(label) } else { set.insert(label) }
+        } else {
+            set = [label]
+            other[q.text] = ""
+        }
+        picks[q.text] = set
+    }
+}

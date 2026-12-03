@@ -1515,5 +1515,119 @@ class FeedTest(unittest.TestCase):
             f.kick()
 
 
+class LocalStateTest(unittest.TestCase):
+    """wd sessions --json: what the local menu-bar app reads."""
+
+    def setUp(self):
+        from wd import local
+
+        self.local = local
+        self.tmp = Path(tempfile.mkdtemp())
+        self.home_default = self.tmp / ".claude"
+        self.home_default.mkdir()
+        self.other = self.tmp / "claude-other"
+        self.other.mkdir()
+        self.proj = self.tmp / "proj"
+        self.proj.mkdir()
+        p = mock.patch.object(local, "DEFAULT_DIR", self.home_default)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_default_profile_runs_with_config_dir_unset(self):
+        self.assertIsNone(self.local.launch_config_dir(self.home_default))
+        self.assertEqual(self.local.launch_config_dir(self.other), str(self.other))
+
+    def test_trusted_dirs_only_existing_local_trusted_folders(self):
+        (self.other / ".claude.json").write_text(json.dumps({"projects": {
+            str(self.proj): {"hasTrustDialogAccepted": True},
+            str(self.tmp / "gone"): {"hasTrustDialogAccepted": True},
+            str(self.tmp): {"hasTrustDialogAccepted": False},
+            "ssh:box:/home/x": {"hasTrustDialogAccepted": True},
+        }}))
+        self.assertEqual(self.local.trusted_dirs(self.other), [str(self.proj)])
+
+    def test_default_profile_trust_comes_from_home_claude_json(self):
+        fake_home_json = self.tmp / "home.claude.json"
+        fake_home_json.write_text(json.dumps({"projects": {str(self.proj): {"hasTrustDialogAccepted": True}}}))
+        real_expand = Path.expanduser
+        with mock.patch.object(Path, "expanduser", lambda p: fake_home_json if str(p) == "~/.claude.json" else real_expand(p)):
+            self.assertEqual(self.local.trusted_dirs(self.home_default), [str(self.proj)])
+        self.assertEqual(self.local.trusted_dirs(self.other), [])  # unreadable state file -> nothing
+
+    def test_local_state_shape_and_status_folding(self):
+        cfg = cfgmod.Config(host="box", profiles=[cfgmod.Profile("p", self.other, "personal")],
+                            realms={"personal": cfgmod.Realm("personal", view_port=8740)},
+                            hub=cfgmod.Hub(), home=self.tmp)
+
+        class Fake:
+            def collect(self_inner):
+                return [SessionSnap(realm="personal", host="box", profile="p", pid=1, session_id="abc", kind="bg", status="shell")]
+
+        state = self.local.local_state(cfg, {f"p|{self.other}|personal": Fake()})
+        self.assertEqual(state["host"], "box")
+        self.assertEqual(state["views"], {"personal": 8740})
+        self.assertEqual(state["profiles"][0]["launch_config_dir"], str(self.other))
+        s = state["sessions"][0]
+        self.assertEqual((s["kind"], s["status"], s["status_detail"]), ("bg", "busy", "shell"))
+        self.assertEqual(state["browser"], "Google Chrome")
+
+    def test_malformed_trust_list_affects_only_that_profile(self):
+        (self.other / ".claude.json").write_text(json.dumps({"projects": ["not", "a", "dict"]}))
+        self.assertEqual(self.local.trusted_dirs(self.other), [])
+        (self.other / ".claude.json").write_text(json.dumps(["top", "level", "list"]))
+        self.assertEqual(self.local.trusted_dirs(self.other), [])
+
+    def test_board_port_falls_back_to_local_hub(self):
+        cfg = cfgmod.Config(host="box", profiles=[],
+                            realms={"personal": cfgmod.Realm("personal", hub=["local"]),
+                                    "work": cfgmod.Realm("work", view_port=8741),
+                                    "other": cfgmod.Realm("other")},
+                            hub=cfgmod.Hub(realm="personal", port=8740), home=self.tmp)
+        self.assertEqual(self.local.view_ports(cfg), {"personal": 8740, "work": 8741})
+
+    def test_watch_answers_a_poke_and_exits_when_stdin_closes(self):
+        import io
+
+        r, w = os.pipe()
+        os.write(w, b"\n")
+        os.close(w)
+        out = io.StringIO()
+        calls = []
+
+        def fake_state(cfg, collectors):
+            calls.append(id(collectors))
+            return {"sessions": []}
+
+        with mock.patch.object(self.local, "local_state", fake_state), os.fdopen(r) as inp:
+            self.assertEqual(self.local.watch(None, interval=5, out=out, inp=inp), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)  # first state, then the answer to the poke
+        self.assertEqual(len(set(calls)), 1)  # collectors (transcript offsets) survive between reads
+
+    def test_watch_reloads_an_edited_config(self):
+        import io
+
+        path = self.tmp / "config.toml"
+        path.write_text('[[profiles]]\nlabel = "a"\nconfig_dir = "%s"\nrealm = "personal"\n' % self.other)
+        cfg = cfgmod.load(path)
+        r, w = os.pipe()
+        out = io.StringIO()
+        seen = []
+
+        def fake_state(cfg, collectors):
+            seen.append([p.label for p in cfg.profiles])
+            if len(seen) == 1:  # edit the file between the first and second read
+                path.write_text('[[profiles]]\nlabel = "b"\nconfig_dir = "%s"\nrealm = "work"\n' % self.other)
+                os.utime(path, (time.time() + 5, time.time() + 5))
+                os.write(w, b"\n")
+                os.close(w)
+            return {"sessions": []}
+
+        with mock.patch.object(self.local, "local_state", fake_state), os.fdopen(r) as inp:
+            self.local.watch(cfg, interval=5, out=out, inp=inp)
+        self.assertEqual(seen[0], ["a"])
+        self.assertEqual(seen[1], ["b"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,17 @@ what every session is doing right now.
   opens each realm's "開啟" links in the profile you configured
   (`[view.browser_profiles]`).
 
+## Switchboard（總機）— macOS app
+
+[`macos/`](macos/README.md) holds **Switchboard（總機）**, a native app for the
+Mac you sit at: one window with every Claude Code session on that machine
+(terminal, background or started in the app), a native chat view to talk to
+them, one-click permission approvals, and new work dispatched under any of your
+accounts — colour-coded by realm so work and personal never mix. It is local
+only (no port), reads `wd sessions --watch`, and talks to Claude Code through its
+stream-json mode (the protocol the Agent SDK uses). See the
+[user guide](macos/README.md).
+
 ## Quick start
 
 Requires [uv](https://docs.astral.sh/uv/) (installs its own Python ≥ 3.11).
