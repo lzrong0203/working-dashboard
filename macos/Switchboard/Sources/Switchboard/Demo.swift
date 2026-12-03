@@ -62,6 +62,14 @@ enum Demo {
         return c
     }
 
+    static var remote: [Session] {
+        var s = Session(profile: "work", realm: "work", sessionId: "r1", name: "夜間資料整理", status: "busy", minutesAgo: 12,
+                        cwd: "/home/you/pipeline", recap: "第 3 批資料處理完，正在比對欄位。")
+        s.host = "work-mini"
+        s.lastPrompt = "把昨天的資料重新跑一次，有錯誤就停下來"
+        return [s]
+    }
+
     static var parked: [ParkedSession] {
         [ParkedSession(profile: "personal", realm: "personal", sessionId: "d6", name: "清理舊照片", cwd: "\(root)/notes",
                        stoppedAt: Date().addingTimeInterval(-3 * 3600))]

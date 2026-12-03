@@ -94,8 +94,12 @@ def local_state(cfg: cfgmod.Config, collectors: dict[str, ClaudeCollector] | Non
             "launch_config_dir": launch_config_dir(p.config_dir),
             "trusted_dirs": trusted_dirs(p.config_dir),
         })
-        # same clipping and status folding as the wire format (e.g. "shell" -> busy)
-        sessions += [redact(s, "full").to_dict() for s in col.collect()]
+        # same clipping and status folding as the wire format (e.g. "shell" -> busy);
+        # local only, so the transcript path can be included for a full view
+        for snap in col.collect():
+            d = redact(snap, "full").to_dict()
+            d["transcript"] = col.transcript_path(snap.session_id)
+            sessions.append(d)
     return {
         "host": cfg.host,
         "profiles": profiles,

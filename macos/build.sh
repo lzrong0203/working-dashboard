@@ -14,6 +14,8 @@ stage=$(mktemp -d)/Switchboard.app
 mkdir -p "$stage/Contents/MacOS"
 cp .build/release/Switchboard "$stage/Contents/MacOS/Switchboard"
 cp Info.plist "$stage/Contents/Info.plist"
+mkdir -p "$stage/Contents/Resources"
+cp Resources/AppIcon.icns "$stage/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$stage"
 
 mkdir -p "$dest"

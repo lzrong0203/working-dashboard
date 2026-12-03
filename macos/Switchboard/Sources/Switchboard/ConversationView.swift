@@ -51,9 +51,9 @@ struct ConversationView: View {
     @ViewBuilder private var composer: some View {
         if case .ended(let why) = chat.phase {
             HStack {
-                Text(why).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                Text(why).sbFont(.callout).foregroundStyle(.secondary).lineLimit(2)
                 Spacer()
-                if let note = reconnectNote { Text(note).font(.caption).foregroundStyle(.red) }
+                if let note = reconnectNote { Text(note).sbFont(.caption1).foregroundStyle(.red) }
                 Button("重新接上") {
                     // through the same checks as any takeover (trust, account, not running elsewhere)
                     guard let sid = chat.sessionId else { return }
@@ -71,7 +71,7 @@ struct ConversationView: View {
                     Image(systemName: realmSymbol(chat.realm)).foregroundStyle(realmColor(chat.realm))
                     Text("傳給 \(store.state?.realmLabel(chat.realm) ?? chat.realm) · \(chat.profile.label) · \((chat.cwd as NSString).lastPathComponent)")
                 }
-                .font(.caption)
+                .sbFont(.caption1)
                 .foregroundStyle(.secondary)
                 HStack(alignment: .bottom, spacing: 8) {
                     PromptEditor(text: $chat.draft,
@@ -117,15 +117,15 @@ struct ConversationHeader<Actions: View>: View {
         HStack(spacing: 10) {
             RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.headline).lineLimit(1)
+                Text(title).sbFont(.headline, weight: .semibold).lineLimit(1)
                 Text("\(profile) · \((cwd as NSString).abbreviatingWithTildeInPath)")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    .sbFont(.caption1).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     .help(cwd)
             }
             Spacer()
             HStack(spacing: 4) {
                 StatusGlyph(status: status)
-                Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(statusText).sbFont(.caption1).foregroundStyle(.secondary).lineLimit(1)
             }
             actions
         }
@@ -163,7 +163,7 @@ struct MessageList: View {
                     } else if working {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("Claude 正在工作…").font(.callout).foregroundStyle(.secondary)
+                            Text("Claude 正在工作…").sbFont(.callout).foregroundStyle(.secondary)
                         }
                     }
                     Color.clear.frame(height: 1).id("bottom")
@@ -200,7 +200,7 @@ struct ItemRow: View {
         switch item.kind {
         case .user:
             VStack(alignment: .leading, spacing: 4) {
-                Text("你").font(.caption.bold()).foregroundStyle(.secondary)
+                Text("你").sbFont(.caption1, weight: .bold).foregroundStyle(.secondary)
                 Text(item.text)
             }
             .padding(.horizontal, 12).padding(.vertical, 8)
@@ -214,9 +214,9 @@ struct ItemRow: View {
         case .toolResult:
             ToolRow(item: ChatItem(id: item.id, kind: .toolUse, text: "工具結果", tool: ""), result: item)
         case .notice:
-            Text(item.text).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            Text(item.text).sbFont(.caption1).foregroundStyle(.secondary).frame(maxWidth: .infinity)
         case .error:
-            Label(item.text, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.red)
+            Label(item.text, systemImage: "exclamationmark.triangle.fill").sbFont(.callout).foregroundStyle(.red)
         }
     }
 }
@@ -249,11 +249,11 @@ struct ToolRow: View {
         VStack(alignment: .leading, spacing: 6) {
             Button { open.toggle() } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: open ? "chevron.down" : "chevron.right").font(.caption2).frame(width: 10)
-                    Image(systemName: icon).font(.caption).foregroundStyle(.secondary)
-                    Text(item.text).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: open ? "chevron.down" : "chevron.right").sbFont(.caption2).frame(width: 10)
+                    Image(systemName: icon).sbFont(.caption1).foregroundStyle(.secondary)
+                    Text(item.text).sbFont(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     if result?.isError == true {
-                        Label("失敗", systemImage: "xmark.octagon.fill").font(.caption).foregroundStyle(.red)
+                        Label("失敗", systemImage: "xmark.octagon.fill").sbFont(.caption1).foregroundStyle(.red)
                     }
                     Spacer()
                 }
@@ -293,13 +293,13 @@ struct CodeBlock: View {
         VStack(alignment: .leading, spacing: 4) {
             ScrollView(.horizontal) {
                 Text(all || text.count <= 3000 ? text : String(text.prefix(3000)) + "\n…")
-                    .font(.system(.caption, design: .monospaced))
+                    .sbFont(.caption1, design: .monospaced)
                     .foregroundStyle(error ? .red : .primary)
                     .padding(8)
             }
             .frame(maxHeight: all ? 420 : nil)
             if text.count > 3000 {
-                Button(all ? "收起" : "顯示全部（\(text.count) 字）") { all.toggle() }.buttonStyle(.link).font(.caption).padding([.leading, .bottom], 8)
+                Button(all ? "收起" : "顯示全部（\(text.count) 字）") { all.toggle() }.buttonStyle(.link).sbFont(.caption1).padding([.leading, .bottom], 8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -325,14 +325,14 @@ struct PermissionCard: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                Text("需要你允許：\(permission.tool)").font(.headline)
+                Text("需要你允許：\(permission.tool)").sbFont(.headline, weight: .semibold)
                 RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm, compact: true)
                 Spacer()
                 if !permission.detail.isEmpty {
-                    Button(showDetail ? "收起細節" : "看細節") { showDetail.toggle() }.buttonStyle(.link).font(.caption)
+                    Button(showDetail ? "收起細節" : "看細節") { showDetail.toggle() }.buttonStyle(.link).sbFont(.caption1)
                 }
             }
-            Text(permission.summary).font(.callout)
+            Text(permission.summary).sbFont(.callout)
             if let command {
                 CodeBlock(text: command)  // the exact command, never truncated away
             }
@@ -398,10 +398,10 @@ struct QuestionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("Claude 想問你", systemImage: "questionmark.bubble.fill").font(.headline).foregroundStyle(realmColor(realm))
+            Label("Claude 想問你", systemImage: "questionmark.bubble.fill").sbFont(.headline, weight: .semibold).foregroundStyle(realmColor(realm))
             ForEach(questions) { q in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(q.text).font(.callout.bold())
+                    Text(q.text).sbFont(.callout, weight: .bold)
                     ForEach(q.options, id: \.label) { o in
                         let on = picks[q.text, default: []].contains(o.label)
                         Button { toggle(q, o.label) } label: {
@@ -410,7 +410,7 @@ struct QuestionCard: View {
                                     .foregroundStyle(on ? realmColor(realm) : .secondary)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(o.label)
-                                    if !o.note.isEmpty { Text(o.note).font(.caption).foregroundStyle(.secondary) }
+                                    if !o.note.isEmpty { Text(o.note).sbFont(.caption1).foregroundStyle(.secondary) }
                                 }
                             }
                             .contentShape(Rectangle())

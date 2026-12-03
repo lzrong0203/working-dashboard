@@ -116,7 +116,7 @@ struct Tag: View {
 
     var body: some View {
         Text(text)
-            .font(.caption2)
+            .sbFont(.caption2)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 5)
             .padding(.vertical, 1)
@@ -158,7 +158,7 @@ struct PromptEditor: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             TextEditor(text: $text)
-                .font(.body)
+                .sbFont(.body)
                 .scrollContentBackground(.hidden)
                 .focused(focused)
                 .frame(minHeight: minHeight)
@@ -185,4 +185,38 @@ func defaultWorkName() -> String {
     let f = DateFormatter()
     f.dateFormat = "MM/dd HH:mm"
     return "總機 \(f.string(from: Date()))"
+}
+
+// MARK: font scale (⌘+ / ⌘- / ⌘0)
+
+private struct ScaleKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
+
+extension EnvironmentValues {
+    var sbScale: CGFloat {
+        get { self[ScaleKey.self] }
+        set { self[ScaleKey.self] = newValue }
+    }
+}
+
+/// A system text style, scaled by the app's font-size setting.
+struct SBFont: ViewModifier {
+    @Environment(\.sbScale) private var scale
+    let style: NSFont.TextStyle
+    var weight: Font.Weight = .regular
+    var design: Font.Design = .default
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: NSFont.preferredFont(forTextStyle: style).pointSize * scale, weight: weight, design: design))
+    }
+}
+
+extension View {
+    func sbFont(_ style: NSFont.TextStyle, weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
+        modifier(SBFont(style: style, weight: weight, design: design))
+    }
+
+    /// Root of a window: applies the scale and a scaled default body font.
+    func sbScaled(_ scale: CGFloat) -> some View {
+        sbFont(.body).environment(\.sbScale, scale)  // scale outside, so the body font sees it
+    }
 }

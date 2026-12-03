@@ -1563,6 +1563,9 @@ class LocalStateTest(unittest.TestCase):
             def collect(self_inner):
                 return [SessionSnap(realm="personal", host="box", profile="p", pid=1, session_id="abc", kind="bg", status="shell")]
 
+            def transcript_path(self_inner, sid):
+                return "/t/abc.jsonl" if sid == "abc" else ""
+
         state = self.local.local_state(cfg, {f"p|{self.other}|personal": Fake()})
         self.assertEqual(state["host"], "box")
         self.assertEqual(state["views"], {"personal": 8740})
@@ -1570,6 +1573,7 @@ class LocalStateTest(unittest.TestCase):
         s = state["sessions"][0]
         self.assertEqual((s["kind"], s["status"], s["status_detail"]), ("bg", "busy", "shell"))
         self.assertEqual(state["browser"], "Google Chrome")
+        self.assertEqual(s["transcript"], "/t/abc.jsonl")
 
     def test_malformed_trust_list_affects_only_that_profile(self):
         (self.other / ".claude.json").write_text(json.dumps({"projects": ["not", "a", "dict"]}))

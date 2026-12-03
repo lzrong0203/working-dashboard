@@ -15,7 +15,9 @@ struct ChatItem: Identifiable, Hashable {
 enum Transcript {
     /// Where a conversation's transcript lives: <config dir>/projects/<slug>/<id>.jsonl.
     static func file(configDir: String, sessionId: String) -> URL? {
+        // projects/ is often a symlink (profiles sharing one transcript store): follow it
         let projects = URL(fileURLWithPath: (configDir as NSString).expandingTildeInPath).appendingPathComponent("projects")
+            .resolvingSymlinksInPath()
         guard let dirs = try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil) else { return nil }
         for d in dirs {
             let f = d.appendingPathComponent("\(sessionId).jsonl")
@@ -50,6 +52,7 @@ enum Transcript {
         let base = obj["uuid"] as? String ?? fallbackId
         if let s = msg["content"] as? String {
             guard type == "user" else { return [ChatItem(id: base, kind: .assistant, text: s)] }
+            if let n = injectedNotice(s) { return [ChatItem(id: base, kind: .notice, text: n)] }
             return isNoise(s) ? [] : [ChatItem(id: base, kind: .user, text: s)]
         }
         guard let blocks = msg["content"] as? [[String: Any]] else { return [] }
@@ -59,6 +62,7 @@ enum Transcript {
             switch b["type"] as? String {
             case "text":
                 let t = (b["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if type == "user", let n = injectedNotice(t) { out.append(ChatItem(id: id, kind: .notice, text: n)); continue }
                 if t.isEmpty || (type == "user" && isNoise(t)) { continue }
                 out.append(ChatItem(id: id, kind: type == "user" ? .user : .assistant, text: t))
             case "tool_use":
@@ -75,6 +79,14 @@ enum Transcript {
             }
         }
         return out
+    }
+
+    /// Messages Claude Code injects into the user turn (not typed by you).
+    static func injectedNotice(_ s: String) -> String? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.hasPrefix("<task-notification>") { return "（背景工作有結果了）" }
+        if t.hasPrefix("<agent-message") || t.hasPrefix("<cross-session") { return "（其他 session 傳來訊息）" }
+        return nil
     }
 
     static func isNoise(_ s: String) -> Bool {

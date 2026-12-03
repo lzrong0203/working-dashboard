@@ -15,6 +15,25 @@ final class Store: ObservableObject {
     @Published private(set) var chats: [ChatSession] = []
     /// main-window selection: "chat:<id>", "conv:<profile|sessionId>" or "parked:<profile|sessionId>"
     @Published var selection: String?
+    /// sessions on other machines, from the hubs (read-only)
+    @Published private(set) var remote: [Session] = []
+    @Published var fontScale: Double = UserDefaults.standard.object(forKey: "fontScale") as? Double ?? 1.0 {
+        didSet { UserDefaults.standard.set(fontScale, forKey: "fontScale") }
+    }
+    @Published var openMainAtLaunch: Bool = UserDefaults.standard.object(forKey: "openMainAtLaunch") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(openMainAtLaunch, forKey: "openMainAtLaunch") }
+    }
+    private var remoteTimer: Timer?
+    /// last good snapshot per hub port: a tunnel that stalls for a moment must not
+    /// make that machine's sessions vanish
+    private var remoteCache: [Int: (sessions: [Session], at: Date)] = [:]
+    private var remoteRefreshing = false
+    private var remoteTick = 0
+    /// host -> when its data was last refreshed, for hosts whose hub is currently unreachable
+    @Published private(set) var staleHosts: [String: Date] = [:]
+
+    func zoom(_ step: Double) { fontScale = step == 0 ? 1.0 : min(1.8, max(0.8, ((fontScale * 10).rounded() + step) / 10)) }
+
     @Published var notifyOnWaiting: Bool = UserDefaults.standard.object(forKey: "notifyOnWaiting") as? Bool ?? true {
         didSet { UserDefaults.standard.set(notifyOnWaiting, forKey: "notifyOnWaiting") }
     }
@@ -30,7 +49,7 @@ final class Store: ObservableObject {
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.knownKey),
            let list = try? JSONDecoder().decode([ParkedSession].self, from: data) {
-            known = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            known = Dictionary(list.filter { !Self.isSelfTest($0.name) }.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         }
     }
 
@@ -43,7 +62,15 @@ final class Store: ObservableObject {
     }
     var waiting: [Session] { externalSessions.filter(\.isWaiting).sorted { $0.statusSince < $1.statusSince } }
     var chatsNeedingYou: [ChatSession] { chats.filter { $0.phase == .needsPermission } }
-    var waitingCount: Int { waiting.count + chatsNeedingYou.count }
+    var remoteWaiting: [Session] { remote.filter { $0.isWaiting && !$0.isStale } }
+    /// realms to show: local profiles' realms first, then any realm seen only on a hub
+    var allRealms: [String] {
+        var r = state?.realms ?? []
+        for s in remote where !r.contains(s.realm) { r.append(s.realm) }
+        return r
+    }
+    @Published var boardRealm: String?
+    var waitingCount: Int { waiting.count + chatsNeedingYou.count + remoteWaiting.count }
 
     func chat(id: String) -> ChatSession? { chats.first { $0.id == id } }
     func chat(conversation: String) -> ChatSession? { chats.first { $0.conversation == conversation } }
@@ -140,6 +167,7 @@ final class Store: ObservableObject {
             parked = Demo.parked
             lastUpdate = Date()
             if let p = state?.profiles.first { adopt(Demo.chat(p)) }
+            remote = Demo.remote
             return
         }
         if canNotify {
@@ -149,14 +177,57 @@ final class Store: ObservableObject {
         watcher.onState = { [weak self] st in self?.apply(st) }
         watcher.onError = { [weak self] e in self?.error = e }
         watcher.start()
+        // every 15 s while a window is open, once a minute otherwise (each read
+        // goes through the hub's ssh tunnel)
+        remoteTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let visible = NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
+                self.remoteTick += 1
+                if visible || self.remoteTick % 4 == 0 { await self.refreshRemote() }
+            }
+        }
     }
 
     func refresh() {
-        if !demo { watcher.poke() }
+        if !demo {
+            watcher.poke()
+            Task { await refreshRemote() }
+        }
     }
 
+    /// Other machines' sessions from each realm's hub; this machine's own come from wd.
+    func refreshRemote() async {
+        guard let st = state, !remoteRefreshing else { return }
+        remoteRefreshing = true
+        defer { remoteRefreshing = false }
+        var stale: [String: Date] = [:]
+        let now = Date()
+        for port in Set(st.views.values) {
+            switch await Hubs.fetch(port: port) {
+            case .success(let list):
+                remoteCache[port] = (list.filter { $0.host != st.host && $0.status != "gone" }, now)
+            case .failure:
+                guard let c = remoteCache[port] else { continue }
+                if now.timeIntervalSince(c.at) > 600 {
+                    remoteCache[port] = nil  // unreachable for 10 minutes: stop showing old data
+                } else {
+                    for h in Set(c.sessions.map(\.host)) { stale[h] = c.at }
+                }
+            }
+        }
+        for port in remoteCache.keys where !st.views.values.contains(port) { remoteCache[port] = nil }
+        staleHosts = stale
+        remote = remoteCache.values.flatMap(\.sessions)
+            .sorted { ($0.host, $0.sortRank, -$0.statusSince) < ($1.host, $1.sortRank, -$1.statusSince) }
+    }
+
+    func remoteSession(id: String) -> Session? { remote.first { $0.remoteId == id } }
+
     private func apply(_ st: LocalState) {
-        if state == nil || error != nil { Log.write("state ok: \(st.sessions.count) sessions") }
+        let first = state == nil
+        if first || error != nil { Log.write("state ok: \(st.sessions.count) sessions") }
+        defer { if first { Task { await refreshRemote() } } }
         notifyTransitions(st.sessions)
         trackBackground(st.sessions)
         state = st
@@ -177,6 +248,7 @@ final class Store: ObservableObject {
     /// ⌘J: select the next conversation that needs you (cycles).
     func selectNextNeedingYou() {
         let tags = chatsNeedingYou.map { "chat:\($0.id)" } + waiting.map { "conv:\($0.conversation)" }
+            + remoteWaiting.map { "remote:\($0.remoteId)" }
         guard !tags.isEmpty else { return }
         if let cur = selection, let i = tags.firstIndex(of: cur) {
             selection = tags[(i + 1) % tags.count]
@@ -199,7 +271,7 @@ final class Store: ObservableObject {
     /// in temp folders (short-lived tool runs) are ignored.
     private func trackBackground(_ sessions: [Session]) {
         var changed = false
-        let tracked = sessions.filter { !Self.isTemp($0.cwd) && !$0.sessionId.isEmpty }
+        let tracked = sessions.filter { !Self.isTemp($0.cwd) && !$0.sessionId.isEmpty && !Self.isSelfTest($0.name) }
         let live = Set(tracked.map(\.conversation)).union(chats.filter(\.isAlive).compactMap(\.conversation))
         for s in tracked {
             let entry = ParkedSession(profile: s.profile, realm: s.realm, sessionId: s.sessionId, name: s.title, cwd: s.cwd, stoppedAt: nil,
@@ -224,6 +296,8 @@ final class Store: ObservableObject {
         if changed { saveKnown() }
         recomputeParked()
     }
+
+    private static func isSelfTest(_ name: String) -> Bool { name.hasPrefix("switchboard-selftest") }
 
     private static func isTemp(_ path: String) -> Bool {
         let tmp = (NSTemporaryDirectory() as NSString).resolvingSymlinksInPath

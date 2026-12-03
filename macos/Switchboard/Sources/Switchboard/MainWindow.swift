@@ -37,6 +37,7 @@ struct MainWindow: View {
         }
         .frame(minWidth: 920, minHeight: 600)
         .navigationTitle("總機")
+        .sbScaled(store.fontScale)
     }
 }
 
@@ -49,20 +50,21 @@ struct Sidebar: View {
         List(selection: $store.selection) {
             if store.demo {
                 Label("示範模式：資料是假的，動作不會執行", systemImage: "theatermasks")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .sbFont(.caption1).foregroundStyle(.secondary)
             }
             if let e = store.error {
-                Label(e, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
+                Label(e, systemImage: "exclamationmark.triangle.fill").sbFont(.caption1).foregroundStyle(.red)
             }
             if store.waitingCount > 0 {
                 Section {
                     ForEach(store.chatsNeedingYou) { c in ChatRow(chat: c, showRealm: true).tag("chat:\(c.id)") }
                     ForEach(store.waiting) { s in SessionRowView(session: s, showRealm: true).tag("conv:\(s.conversation)") }
+                    ForEach(store.remoteWaiting) { s in RemoteRow(session: s, showRealm: true).tag("remote:\(s.remoteId)") }
                 } header: {
                     Label("需要你（\(store.waitingCount)）", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange)
                 }
             }
-            ForEach(store.state?.realms ?? [], id: \.self) { realm in
+            ForEach(store.allRealms, id: \.self) { realm in
                 let liveConvs = Set(store.externalSessions.map(\.conversation))
                 let chats = store.chats.filter { $0.realm == realm && $0.phase != .needsPermission
                     && ($0.isAlive || !liveConvs.contains($0.conversation ?? "")) }
@@ -71,13 +73,24 @@ struct Sidebar: View {
                 Section {
                     ForEach(chats) { c in ChatRow(chat: c).tag("chat:\(c.id)") }
                     ForEach(sessions) { s in SessionRowView(session: s).tag("conv:\(s.conversation)") }
-                    if chats.isEmpty && sessions.isEmpty {
-                        Text("沒有 session").font(.caption).foregroundStyle(.tertiary)
+                    let others = store.remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }
+                    ForEach(Array(Set(others.map(\.host))).sorted(), id: \.self) { host in
+                        HStack(spacing: 4) {
+                            Label("\(host)（其他機器，只能看）", systemImage: "desktopcomputer")
+                            if let at = store.staleHosts[host] {
+                                Text("· 連線中斷，資料是\(relativeTime(at))的").foregroundStyle(.orange)
+                            }
+                        }
+                        .sbFont(.caption2).foregroundStyle(.secondary).padding(.top, 4)
+                        ForEach(others.filter { $0.host == host }) { s in RemoteRow(session: s).tag("remote:\(s.remoteId)") }
+                    }
+                    if chats.isEmpty && sessions.isEmpty && others.isEmpty {
+                        Text("沒有 session").sbFont(.caption1).foregroundStyle(.tertiary)
                     }
                 } header: {
                     HStack(spacing: 6) {
                         RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm, compact: true)
-                        Text("\(chats.count + sessions.count)").foregroundStyle(.secondary)
+                        Text("\(chats.count + sessions.count + store.remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }.count)").foregroundStyle(.secondary)
                     }
                 }
             }
@@ -88,7 +101,7 @@ struct Sidebar: View {
                             StatusGlyph(status: "stopped")
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(p.title).lineLimit(1)
-                                Text("\(p.folderName) · \(p.stoppedAt.map(relativeTime) ?? "")").font(.caption).foregroundStyle(.secondary)
+                                Text("\(p.folderName) · \(p.stoppedAt.map(relativeTime) ?? "")").sbFont(.caption1).foregroundStyle(.secondary)
                             }
                         }
                         .tag("parked:\(p.id)")
@@ -116,7 +129,7 @@ struct ChatRow: View {
                 }
                 Text(chat.phase == .needsPermission ? "要你處理：\(chat.permission?.summary ?? "")"
                      : "總機 · \((chat.cwd as NSString).lastPathComponent) · \(chat.unread && chat.phase == .idle ? "有新回覆" : chat.phase.text)")
-                    .font(.caption).foregroundStyle(chat.phase == .needsPermission ? .orange : .secondary).lineLimit(1)
+                    .sbFont(.caption1).foregroundStyle(chat.phase == .needsPermission ? .orange : .secondary).lineLimit(1)
             }
         }
         .padding(.vertical, 2)
@@ -137,7 +150,7 @@ struct SessionRowView: View {
                     Spacer(minLength: 2)
                     if showRealm { RealmBadge(realm: session.realm, label: store.state?.realmLabel(session.realm) ?? session.realm, compact: true) }
                 }
-                Text(subtitle).font(.caption).foregroundStyle(session.isWaiting ? .orange : .secondary).lineLimit(1)
+                Text(subtitle).sbFont(.caption1).foregroundStyle(session.isWaiting ? .orange : .secondary).lineLimit(1)
             }
         }
         .padding(.vertical, 2)
@@ -169,6 +182,8 @@ struct DetailPane: View {
             } else {
                 Placeholder(showDispatch: $showDispatch, note: "這個 session 已經結束了。")
             }
+        } else if sel.hasPrefix("remote:"), let s = store.remoteSession(id: String(sel.dropFirst(7))) {
+            RemoteSessionView(session: s).id(s.remoteId)
         } else if sel.hasPrefix("parked:"), let p = store.parked.first(where: { $0.id == String(sel.dropFirst(7)) }) {
             ParkedView(parked: p).id(p.id)
         } else {
@@ -185,14 +200,14 @@ struct Placeholder: View {
     var body: some View {
         VStack(spacing: 14) {
             Image(systemName: "person.2.wave.2").font(.system(size: 44)).foregroundStyle(.tertiary)
-            Text(note ?? "選左邊一個 session 來看它在做什麼、跟它對話").font(.title3).foregroundStyle(.secondary)
+            Text(note ?? "選左邊一個 session 來看它在做什麼、跟它對話").sbFont(.title3).foregroundStyle(.secondary)
             if store.waitingCount > 0 {
                 Text("有 \(store.waitingCount) 個在等你，在左邊最上面。").foregroundStyle(.orange)
             }
             Button { showDispatch = true } label: { Label("派新工作", systemImage: "plus") }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-            Text("⌘N 派新工作 · ⌘R 重新整理").font(.caption).foregroundStyle(.tertiary)
+            Text("⌘N 派新工作 · ⌘R 重新整理").sbFont(.caption1).foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -221,7 +236,7 @@ struct ExternalSessionView: View {
 
     private var actionBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(explanation).font(.callout).foregroundStyle(.secondary)
+            Text(explanation).sbFont(.callout).foregroundStyle(.secondary)
             HStack(spacing: 8) {
                 if session.isBackground {
                     Button { act { await take(fork: false) } } label: { Label("在總機接手", systemImage: "bubble.left.and.text.bubble.right") }
@@ -246,7 +261,7 @@ struct ExternalSessionView: View {
                 if busy { ProgressView().controlSize(.small) }
             }
             .disabled(busy || store.demo)
-            if let note { Text(note).font(.caption).foregroundStyle(.red).textSelection(.enabled) }
+            if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).textSelection(.enabled) }
         }
         .padding(12)
         .background(.bar)
@@ -262,8 +277,11 @@ struct ExternalSessionView: View {
     }
 
     private func reload() {
-        guard let p = store.profile(session.profile),
-              let url = Transcript.file(configDir: p.configDir, sessionId: session.sessionId) else { return }
+        // the reported path, while it still exists; otherwise look it up again
+        let known = session.transcript.isEmpty || !FileManager.default.fileExists(atPath: session.transcript)
+            ? nil : URL(fileURLWithPath: session.transcript)
+        guard let url = known ?? store.profile(session.profile).flatMap({ Transcript.file(configDir: $0.configDir, sessionId: session.sessionId) })
+        else { return }
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
         guard size != loadedSize else { return }
         loadedSize = size
@@ -298,7 +316,7 @@ struct ParkedView: View {
             Divider()
             MessageList(items: items)
             HStack {
-                Text("這個 session 已經結束，對話還在。").font(.callout).foregroundStyle(.secondary)
+                Text("這個 session 已經結束，對話還在。").sbFont(.callout).foregroundStyle(.secondary)
                 Spacer()
                 Button("從清單移除") { store.forget(parked) }
                 Button { Task { if case .failure(let e) = await store.takeOver(Target(parked), fork: false) { note = e.localizedDescription } } } label: {
@@ -309,7 +327,7 @@ struct ParkedView: View {
             }
             .padding(12)
             .background(.bar)
-            if let note { Text(note).font(.caption).foregroundStyle(.red).padding(.bottom, 8) }
+            if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).padding(.bottom, 8) }
         }
         .task {
             if let p = store.profile(parked.profile), let url = Transcript.file(configDir: p.configDir, sessionId: parked.sessionId) {

@@ -33,7 +33,7 @@ struct BoardView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let port = store.state?.views[realm], let url = URL(string: "http://localhost:\(port)/") {
-                WebView(url: url).id(url)
+                WebView(url: url, zoom: store.fontScale).id(url)
             } else {
                 Text("這台沒有設定看板（config 的 [realms.*] view_port）。")
                     .foregroundStyle(.secondary)
@@ -41,13 +41,17 @@ struct BoardView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)
-        .onAppear { if realm.isEmpty { realm = realms.first ?? "" } }
+        .onAppear {
+            if let r = store.boardRealm, realms.contains(r) { realm = r } else if realm.isEmpty { realm = realms.first ?? "" }
+        }
+        .onChange(of: store.boardRealm) { if let r = store.boardRealm, realms.contains(r) { realm = r } }
         .onChange(of: realms) { if !realms.contains(realm) { realm = realms.first ?? "" } }
     }
 }
 
 struct WebView: NSViewRepresentable {
     let url: URL
+    var zoom: Double = 1
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -55,11 +59,12 @@ struct WebView: NSViewRepresentable {
         let w = WKWebView()
         w.uiDelegate = context.coordinator
         w.navigationDelegate = context.coordinator
+        w.pageZoom = zoom
         w.load(URLRequest(url: url))
         return w
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
+    func updateNSView(_ nsView: WKWebView, context: Context) { nsView.pageZoom = zoom }
 
     final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate {
         /// Only web links leave the board, and only to the browser; other schemes

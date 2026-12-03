@@ -18,9 +18,9 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
-    <!-- menu-bar only: no Dock icon -->
-    <key>LSUIElement</key>
-    <true/>
+    <!-- a regular app (Dock, ⌘Tab) that also lives in the menu bar -->
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <!-- 切到終端機: select the Terminal tab a session runs in (never types into it) -->
     <key>NSAppleEventsUsageDescription</key>
     <string>總機只會把那個 session 所在的 Terminal 分頁切到前面，不會替你打字。</string>

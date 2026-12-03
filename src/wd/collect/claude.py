@@ -465,6 +465,11 @@ class ClaudeCollector:
         except Exception:  # an unreadable transcript costs that session its summary, nothing more
             return tail.state
 
+    def transcript_path(self, session_id: str) -> str:
+        """The transcript file found for a session ("" if none yet)."""
+        tail = self._tails.get(session_id)
+        return str(tail.path) if tail is not None else ""
+
     def _unknown(self, key: tuple) -> None:
         if key not in self._unreadable:
             self._unreadable.add(key)

@@ -16,15 +16,16 @@ struct MenuView: View {
             footer
         }
         .frame(width: 360)
+        .sbScaled(store.fontScale)
         .onAppear { store.refresh() }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "person.2.wave.2.fill").font(.title2).foregroundStyle(.tint)
+            Image(systemName: "person.2.wave.2.fill").sbFont(.title2).foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 1) {
-                Text("總機").font(.headline)
-                Text(summary).font(.caption).foregroundStyle(store.waitingCount > 0 ? .orange : .secondary)
+                Text("總機").sbFont(.headline, weight: .semibold)
+                Text(summary).sbFont(.caption1).foregroundStyle(store.waitingCount > 0 ? .orange : .secondary)
             }
             Spacer()
             Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
@@ -37,17 +38,17 @@ struct MenuView: View {
     @ViewBuilder private var content: some View {
         if let e = store.error, store.state == nil {
             VStack(alignment: .leading, spacing: 6) {
-                Label("還連不上 wd", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.headline)
-                Text(e).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                Label("還連不上 wd", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).sbFont(.headline, weight: .semibold)
+                Text(e).sbFont(.caption1).foregroundStyle(.secondary).textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
         } else if store.state == nil {
             ProgressView("讀取中…").padding(24)
-        } else if store.externalSessions.isEmpty && store.chats.isEmpty {
+        } else if store.externalSessions.isEmpty && store.chats.isEmpty && store.remote.isEmpty {
             VStack(spacing: 6) {
-                Image(systemName: "moon.zzz").font(.title).foregroundStyle(.tertiary)
-                Text("這台電腦現在沒有 Claude Code session").font(.callout).foregroundStyle(.secondary)
+                Image(systemName: "moon.zzz").sbFont(.title1).foregroundStyle(.tertiary)
+                Text("這台電腦現在沒有 Claude Code session").sbFont(.callout).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
             .padding(24)
@@ -64,7 +65,7 @@ struct MenuView: View {
 
     private var needsYou: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("需要你", systemImage: "exclamationmark.circle.fill").font(.caption.bold()).foregroundStyle(.orange)
+            Label("需要你", systemImage: "exclamationmark.circle.fill").sbFont(.caption1, weight: .bold).foregroundStyle(.orange)
             ForEach(store.chatsNeedingYou) { c in
                 GlanceRow(title: c.title, detail: "要你處理：\(c.permission?.summary ?? "")", status: c.phase.key, realm: c.realm) {
                     open("chat:\(c.id)")
@@ -72,6 +73,9 @@ struct MenuView: View {
             }
             ForEach(store.waiting) { s in
                 GlanceRow(title: s.title, detail: s.statusText, status: s.status, realm: s.realm) { open("conv:\(s.conversation)") }
+            }
+            ForEach(store.remoteWaiting) { s in
+                GlanceRow(title: s.title, detail: "\(s.host) · \(s.statusText)", status: s.status, realm: s.realm) { open("remote:\(s.remoteId)") }
             }
         }
         .padding(10)
@@ -86,7 +90,7 @@ struct MenuView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm)
-                Text("\(chats.count + sessions.count) 個 · \(busy) 個工作中").font(.caption).foregroundStyle(.secondary)
+                Text("\(chats.count + sessions.count) 個 · \(busy) 個工作中").sbFont(.caption1).foregroundStyle(.secondary)
             }
             ForEach(chats.prefix(4)) { c in
                 GlanceRow(title: c.title, detail: "總機 · \(c.phase.text)", status: c.phase.key, realm: realm, showRealm: false) { open("chat:\(c.id)") }
@@ -98,7 +102,7 @@ struct MenuView: View {
             }
             let more = chats.count + sessions.count - min(chats.count, 4) - min(sessions.count, max(0, 6 - min(chats.count, 4)))
             if more > 0 {
-                Button("還有 \(more) 個…") { open(nil) }.buttonStyle(.link).font(.caption)
+                Button("還有 \(more) 個…") { open(nil) }.buttonStyle(.link).sbFont(.caption1)
             }
         }
         .padding(.leading, 10)
@@ -119,7 +123,7 @@ struct MenuView: View {
 
     private var summary: String {
         guard store.state != nil else { return "讀取中…" }
-        let total = store.externalSessions.count + store.chats.count
+        let total = store.externalSessions.count + store.chats.count + store.remote.count
         return store.waitingCount > 0 ? "\(store.waitingCount) 個在等你 · 共 \(total) 個" : "沒有在等你的 · 共 \(total) 個"
     }
 
@@ -146,11 +150,11 @@ struct GlanceRow: View {
                 StatusGlyph(status: status)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).lineLimit(1)
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detail).sbFont(.caption1).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 4)
                 if showRealm { RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm, compact: true) }
-                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.right").sbFont(.caption2).foregroundStyle(.tertiary)
             }
             .padding(.vertical, 4)
             .padding(.horizontal, 6)
@@ -171,6 +175,7 @@ struct SettingsMenu: View {
         Menu {
             Toggle("有人等你時通知", isOn: $store.notifyOnWaiting)
             Toggle("登入時開啟總機", isOn: Binding(get: { store.launchAtLogin }, set: { store.launchAtLogin = $0 }))
+            Toggle("打開總機時顯示主視窗", isOn: $store.openMainAtLaunch)
             Divider()
             Button("打開紀錄檔") { NSWorkspace.shared.open(Log.url) }
             Button("說明（README）") {
@@ -187,18 +192,5 @@ struct SettingsMenu: View {
         .accessibilityLabel("設定")
     }
 
-    private func quit() {
-        let live = store.chats.filter(\.isAlive)
-        if !live.isEmpty {
-            let a = NSAlert()
-            a.messageText = "結束總機？"
-            a.informativeText = "總機裡還有 \(live.count) 段對話開著。結束後它們會停下來，對話內容會保留，之後可以再接手。"
-            a.addButton(withTitle: "結束")
-            a.addButton(withTitle: "取消")
-            activateApp()
-            guard a.runModal() == .alertFirstButtonReturn else { return }
-            live.forEach { $0.close() }
-        }
-        NSApp.terminate(nil)
-    }
+    private func quit() { NSApp.terminate(nil) }  // the app delegate asks first if chats are open
 }

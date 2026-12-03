@@ -58,6 +58,7 @@ struct ProfileInfo: Decodable, Identifiable, Hashable {
 
 struct Session: Decodable, Identifiable, Hashable {
     var key: String
+    var host: String = ""
     var profile: String
     var realm: String
     var pid: Int
@@ -74,11 +75,16 @@ struct Session: Decodable, Identifiable, Hashable {
     var awaySummaryAt: Int64
     var lastReply: String
     var lastReplyAt: Int64
+    var lastPrompt: String = ""
+    /// hub only: seconds since this session's machine last reported
+    var sourceAgeS: Double = 0
+    /// local transcript file (only for this machine's sessions)
+    var transcript: String = ""
     var id: String { key }
 
     enum CodingKeys: String, CodingKey {
-        case key, profile, realm, pid, sessionId, name, kind, status, statusDetail, statusSince, cwd,
-             bridgeSessionId, aiTitle, awaySummary, awaySummaryAt, lastReply, lastReplyAt
+        case key, host, profile, realm, pid, sessionId, name, kind, status, statusDetail, statusSince, cwd,
+             bridgeSessionId, aiTitle, awaySummary, awaySummaryAt, lastReply, lastReplyAt, lastPrompt, transcript, sourceAgeS
     }
 
     init(profile: String, realm: String, sessionId: String, name: String, kind: String = "interactive",
@@ -108,6 +114,10 @@ struct Session: Decodable, Identifiable, Hashable {
         func s(_ k: CodingKeys) throws -> String { try c.decodeIfPresent(String.self, forKey: k) ?? "" }
         func n(_ k: CodingKeys) throws -> Int64 { try c.decodeIfPresent(Int64.self, forKey: k) ?? 0 }
         key = try s(.key)
+        host = try s(.host)
+        lastPrompt = try s(.lastPrompt)
+        transcript = try s(.transcript)
+        sourceAgeS = (try? c.decodeIfPresent(Double.self, forKey: .sourceAgeS)) ?? 0
         profile = try s(.profile)
         realm = try s(.realm)
         pid = try c.decodeIfPresent(Int.self, forKey: .pid) ?? 0
@@ -135,8 +145,14 @@ struct Session: Decodable, Identifiable, Hashable {
     var title: String {
         if !name.isEmpty { return name }
         if !aiTitle.isEmpty { return aiTitle }
-        return folderName
+        if !folderName.isEmpty { return folderName }
+        return sessionId.isEmpty ? "session \(pid)" : "session \(sessionId.prefix(8))"
     }
+
+    /// a remote machine that stopped reporting (asleep, offline): its status may be old
+    var isStale: Bool { sourceAgeS > 180 }
+    /// stable id for a remote row across hubs and pid changes
+    var remoteId: String { "\(realm)|\(host)|\(sessionId.isEmpty ? key : sessionId)" }
 
     /// The newer of Claude's away summary and its last reply (as the web board does).
     var recap: String {

@@ -26,7 +26,7 @@ struct DispatchView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            Text("派新工作").font(.title2.bold())
+            Text("派新工作").sbFont(.title2, weight: .bold)
 
             section("用哪個帳號") {
                 FlowChips(profiles: profiles, selected: profile?.label ?? "") { p in
@@ -36,13 +36,13 @@ struct DispatchView: View {
                 }
                 if profile == nil && !profileLabel.isEmpty {
                     Label("「\(profileLabel)」已經不在設定裡了，請重新選一個帳號。", systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange).font(.callout)
+                        .foregroundStyle(.orange).sbFont(.callout)
                 }
                 if let p = profile {
                     HStack(spacing: 6) {
                         RealmBadge(realm: p.realm, label: store.state?.realmLabel(p.realm) ?? p.realm)
                         Text("這個工作會用「\(p.label)」帳號，記在\(store.state?.realmLabel(p.realm) ?? p.realm)那邊。")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .sbFont(.callout).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -59,7 +59,7 @@ struct DispatchView: View {
                     Button("其他資料夾…") { chooseFolder() }
                 }
                 Text("只能選這個帳號信任過的資料夾。新資料夾要先在終端機用這個帳號開一次 claude，按「信任」。")
-                    .font(.caption).foregroundStyle(.tertiary)
+                    .sbFont(.caption1).foregroundStyle(.tertiary)
             }
 
             section("要做什麼") {
@@ -86,7 +86,7 @@ struct DispatchView: View {
                 if let message {
                     Label(message, systemImage: failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .foregroundStyle(failed ? .red : .green)
-                        .font(.callout)
+                        .sbFont(.callout)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -103,6 +103,7 @@ struct DispatchView: View {
         }
         .padding(22)
         .frame(width: 600)
+        .sbScaled(store.fontScale)
         .onAppear {
             if profileLabel.isEmpty {
                 profileLabel = store.state?.profile(lastProfile)?.label ?? profiles.first?.label ?? ""
@@ -131,7 +132,7 @@ struct DispatchView: View {
 
     @ViewBuilder private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.headline)
+            Text(title).sbFont(.headline, weight: .semibold)
             content()
         }
     }
@@ -215,7 +216,7 @@ struct FlowChips: View {
                     HStack(spacing: 6) {
                         Circle().fill(realmColor(p.realm)).frame(width: 8, height: 8)
                         Text(p.label).fontWeight(on ? .semibold : .regular)
-                        Text(store.state?.realmLabel(p.realm) ?? p.realm).font(.caption).foregroundStyle(.secondary)
+                        Text(store.state?.realmLabel(p.realm) ?? p.realm).sbFont(.caption1).foregroundStyle(.secondary)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
