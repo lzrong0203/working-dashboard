@@ -26,20 +26,38 @@ enum Transcript {
         return nil
     }
 
-    /// The last `maxBytes` of a transcript, parsed (older history is skipped).
-    static func load(_ url: URL, maxBytes: Int = 1_500_000) -> [ChatItem] {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
-        defer { try? h.close() }
-        let size = (try? h.seekToEnd()) ?? 0
-        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
-        try? h.seek(toOffset: start)
-        let data = (try? h.readToEnd()) ?? Data()
-        var lines = data.split(separator: 0x0A)
-        if start > 0, !lines.isEmpty { lines.removeFirst() }  // partial first line
+    /// The end of a transcript, parsed (older history is skipped). Reads a file,
+    /// so call it off the main thread.
+    static func load(_ url: URL, maxBytes: UInt64 = TranscriptTail.initialBytes) -> [ChatItem] {
+        let tail = TranscriptTail.Reader(url: url, initialBytes: maxBytes)
+        return tail.refresh() ?? []
+    }
+
+    /// Finds a session's transcript off the main thread: the path wd reported
+    /// while it still exists, otherwise a lookup under the account's projects/.
+    static func locate(reported: String, configDir: String?, sessionId: String) async -> URL? {
+        await Task.detached {
+            if !reported.isEmpty, FileManager.default.fileExists(atPath: reported) { return URL(fileURLWithPath: reported) }
+            return configDir.flatMap { file(configDir: $0, sessionId: sessionId) }
+        }.value
+    }
+
+    /// Every message line has one of these as a value (its type and its role),
+    /// however the JSON is spaced; `parse` checks the real type.
+    private static let messageTags = [Data("\"user\"".utf8), Data("\"assistant\"".utf8)]
+
+    /// Rows from complete transcript lines. Lines that can't be a message are
+    /// skipped before JSON parsing (most of a transcript's bytes are tool output
+    /// and bookkeeping).
+    static func parseLines(_ chunk: Data, dropFirst: Bool, lineNo: inout Int) -> [ChatItem] {
+        var lines = chunk.split(separator: 0x0A, omittingEmptySubsequences: true)
+        if dropFirst, !lines.isEmpty { lines.removeFirst() }  // partial first line
         var items: [ChatItem] = []
-        for (i, line) in lines.enumerated() {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
-            items += parse(obj, fallbackId: "t\(i)")
+        for line in lines {
+            lineNo += 1
+            guard messageTags.contains(where: { line.range(of: $0) != nil }),
+                  let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
+            items += parse(obj, fallbackId: "t\(lineNo)")
         }
         return items
     }
@@ -131,5 +149,70 @@ enum Transcript {
               let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]) else { return "" }
         let s = String(decoding: d, as: UTF8.self)
         return limit.map { String(s.prefix($0)) } ?? s
+    }
+}
+
+/// Follows one transcript file without blocking the UI: the first read takes
+/// the last `initialBytes`, later reads only what was appended since. At most
+/// `maxItems` rows are kept.
+actor TranscriptTail {
+    static let initialBytes: UInt64 = 4_000_000
+    static let maxItems = 500
+
+    let url: URL
+    private let reader: Reader
+
+    init(url: URL) {
+        self.url = url
+        reader = Reader(url: url, initialBytes: Self.initialBytes)
+    }
+
+    /// All rows when the file changed since the last call, nil when it didn't.
+    func refresh() -> [ChatItem]? { reader.refresh() }
+
+    /// The synchronous part, also used by `Transcript.load`.
+    final class Reader: @unchecked Sendable {
+        let url: URL
+        let initialBytes: UInt64
+        private var offset: UInt64 = 0
+        private var fileId: UInt64?
+        private var started = false
+        private var lineNo = 0
+        private var items: [ChatItem] = []
+
+        init(url: URL, initialBytes: UInt64) {
+            self.url = url
+            self.initialBytes = initialBytes
+        }
+
+        func refresh() -> [ChatItem]? {
+            guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? h.close() }
+            let size = (try? h.seekToEnd()) ?? 0
+            var st = stat()
+            let id: UInt64? = fstat(h.fileDescriptor, &st) == 0 ? UInt64(st.st_ino) : nil  // the file we opened
+            if started && size == offset && id == fileId { return nil }
+            var dropFirst = false
+            var reset = false
+            // first read, the file was rewritten or replaced, or so much was added
+            // since last time that only the end matters
+            if !started || size < offset || id != fileId || size - offset > initialBytes {
+                fileId = id
+                items = []
+                offset = size > initialBytes ? size - initialBytes : 0
+                dropFirst = offset > 0
+                started = true
+                reset = true
+            }
+            try? h.seek(toOffset: offset)
+            let data = (try? h.readToEnd()) ?? Data()
+            // complete lines only: a line still being written is read next time
+            guard let nl = data.lastIndex(of: 0x0A) else { return reset ? items : nil }
+            let chunk = data[data.startIndex...nl]
+            offset += UInt64(chunk.count)
+            items += Transcript.parseLines(Data(chunk), dropFirst: dropFirst, lineNo: &lineNo)
+            if items.count > TranscriptTail.maxItems { items.removeFirst(items.count - TranscriptTail.maxItems) }
+            return items
+        }
     }
 }

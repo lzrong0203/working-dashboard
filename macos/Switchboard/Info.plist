@@ -23,7 +23,7 @@
     <string>AppIcon</string>
     <!-- 切到終端機: select the Terminal tab a session runs in (never types into it) -->
     <key>NSAppleEventsUsageDescription</key>
-    <string>總機只會把那個 session 所在的 Terminal 分頁切到前面，不會替你打字。</string>
+    <string>總機會把 session 所在的 Terminal 分頁切到前面；你在總機按「送出」時，也會把你寫的那段字打進那個分頁。</string>
     <!-- the board is served by the hub tunnels on localhost -->
     <key>NSAppTransportSecurity</key>
     <dict>

@@ -1,15 +1,18 @@
 import Foundation
 
 /// Launch flags. `--demo` shows built-in sample data and runs nothing (for
-/// screenshots and for trying the app without wd); `--open dispatch|board`
-/// opens that window at launch.
+/// screenshots and for trying the app without wd); `--open main|dispatch|board`
+/// opens that window at launch; `--select <tag>` selects a row in the main window.
 enum Launch {
     static let args = ProcessInfo.processInfo.arguments
     static let demo = args.contains("--demo")
 
-    static func opens(_ id: String) -> Bool {
-        guard let i = args.firstIndex(of: "--open"), i + 1 < args.count else { return false }
-        return args[i + 1] == id
+    static func opens(_ id: String) -> Bool { value("--open") == id }
+
+    /// The argument after `flag`, if given (e.g. `--select conv:<profile|sessionId>`).
+    static func value(_ flag: String) -> String? {
+        guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }
+        return args[i + 1]
     }
 }
 
@@ -67,7 +70,25 @@ enum Demo {
                         cwd: "/home/you/pipeline", recap: "第 3 批資料處理完，正在比對欄位。")
         s.host = "work-mini"
         s.lastPrompt = "把昨天的資料重新跑一次，有錯誤就停下來"
-        return [s]
+        var h = Session(profile: "personal", realm: "personal", sessionId: "r2", name: "相簿備份", status: "idle", minutesAgo: 50,
+                        cwd: "/home/you/photos", recap: "這週新增的 312 張照片都備份好了。")
+        h.host = "home-server"
+        return [s, h]
+    }
+
+    /// Transcript shown for the sample terminal session.
+    static func transcript(for s: Session) -> [ChatItem] {
+        guard s.sessionId == "d3" else { return [] }
+        return [
+            ChatItem(id: "x1", kind: .user, text: "登入頁按了沒反應，幫我查一下"),
+            ChatItem(id: "x2", kind: .toolUse, text: "搜尋 onSubmit", tool: "Grep", detail: "{\"pattern\":\"onSubmit\"}"),
+            ChatItem(id: "x3", kind: .toolResult, text: "src/login.tsx:42", tool: "x2"),
+            ChatItem(id: "x4", kind: .toolUse, text: "修改 ~/Projects/app/src/login.tsx", tool: "Edit", detail: "{\"file_path\":\"src/login.tsx\"}"),
+            ChatItem(id: "x5", kind: .toolResult, text: "ok", tool: "x4"),
+            ChatItem(id: "x6", kind: .toolUse, text: "Run the test suite", tool: "Bash", detail: "{\"command\":\"npm test\"}"),
+            ChatItem(id: "x7", kind: .toolResult, text: "43 passing (3s)", tool: "x6"),
+            ChatItem(id: "x8", kind: .assistant, text: "按鈕的 `onSubmit` 少了 `preventDefault()`，表單送出後整頁重新載入，所以看起來沒反應。改好了，測試 **43 個全過**。要不要順便發版？"),
+        ]
     }
 
     static var parked: [ParkedSession] {

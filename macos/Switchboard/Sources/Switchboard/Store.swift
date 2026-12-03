@@ -119,7 +119,8 @@ final class Store: ObservableObject {
             }
             if case .failure(let e) = await Runner.ensureStopped(t, profile: p, force: false) { return .failure(e) }
         }
-        let history = Transcript.file(configDir: p.configDir, sessionId: t.sessionId).map { Transcript.load($0) } ?? []
+        let configDir = p.configDir, sid = t.sessionId
+        let history = await Task.detached { Transcript.file(configDir: configDir, sessionId: sid).map { Transcript.load($0) } ?? [] }.value
         // reconnecting an ended in-app chat reuses its row
         if !fork, let old = chat(conversation: key) { chats.removeAll { $0.id == old.id } }
         let c = ChatSession(profile: p, cwd: t.cwd, title: fork ? "\(t.title)（分支）" : t.title, history: history,
@@ -162,6 +163,7 @@ final class Store: ObservableObject {
     }
 
     func start() {
+        defer { if let tag = Launch.value("--select") { selection = tag } }
         if demo {
             state = Demo.state
             parked = Demo.parked
@@ -339,6 +341,71 @@ final class Store: ObservableObject {
             c.sound = .default
             UNUserNotificationCenter.current().add(
                 UNNotificationRequest(identifier: "waiting-\(s.conversation)-\(s.statusSince)", content: c, trigger: nil))
+        }
+    }
+
+    // MARK: sidebar
+
+    /// One machine's rows inside a realm: this machine (in-app chats and local
+    /// sessions) or another machine (read-only, from the hub).
+    struct HostGroup: Identifiable {
+        let realm: String
+        let host: String
+        let local: Bool
+        let chats: [ChatSession]
+        let sessions: [Session]
+        var id: String { "host:\(realm)/\(host)" }
+        var count: Int { chats.count + sessions.count }
+    }
+
+    /// Collapsed sidebar sections ("realm:<realm>", "host:<realm>/<host>", "parked"), remembered.
+    @Published var collapsed: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "sidebarCollapsed") ?? []) {
+        didSet { UserDefaults.standard.set(Array(collapsed).sorted(), forKey: "sidebarCollapsed") }
+    }
+
+    func isCollapsed(_ key: String) -> Bool { collapsed.contains(key) }
+    func toggleCollapsed(_ key: String) { if collapsed.contains(key) { collapsed.remove(key) } else { collapsed.insert(key) } }
+
+    /// A realm's rows by machine, this machine first. Waiting rows are listed under 需要你 instead.
+    func hostGroups(_ realm: String) -> [HostGroup] {
+        let liveConvs = Set(externalSessions.map(\.conversation))
+        let chats = self.chats.filter { $0.realm == realm && $0.phase != .needsPermission
+            && ($0.isAlive || !liveConvs.contains($0.conversation ?? "")) }
+        let local = externalSessions.filter { $0.realm == realm && !$0.isWaiting }
+            .sorted { ($0.sortRank, -$0.statusSince) < ($1.sortRank, -$1.statusSince) }
+        var groups: [HostGroup] = []
+        if !chats.isEmpty || !local.isEmpty {
+            groups.append(HostGroup(realm: realm, host: state?.host ?? "這台", local: true, chats: chats, sessions: local))
+        }
+        let others = remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }
+        for host in Set(others.map(\.host)).sorted() {
+            groups.append(HostGroup(realm: realm, host: host, local: false, chats: [], sessions: others.filter { $0.host == host }))
+        }
+        return groups
+    }
+
+    /// Selection tags in sidebar order, skipping collapsed sections (for ⌥⌘↑ / ⌥⌘↓).
+    func sidebarOrder() -> [String] {
+        var tags = chatsNeedingYou.map { "chat:\($0.id)" } + waiting.map { "conv:\($0.conversation)" }
+            + remoteWaiting.map { "remote:\($0.remoteId)" }
+        for realm in allRealms where !isCollapsed("realm:\(realm)") {
+            for g in hostGroups(realm) where !isCollapsed(g.id) {
+                tags += g.chats.map { "chat:\($0.id)" }
+                tags += g.sessions.map { g.local ? "conv:\($0.conversation)" : "remote:\($0.remoteId)" }
+            }
+        }
+        if !isCollapsed("parked") { tags += parked.map { "parked:\($0.id)" } }
+        return tags
+    }
+
+    /// Moves the selection up (-1) or down (+1) the sidebar, from anywhere in the window.
+    func selectAdjacent(_ step: Int) {
+        let tags = sidebarOrder()
+        guard !tags.isEmpty else { return }
+        if let cur = selection, let i = tags.firstIndex(of: cur) {
+            selection = tags[min(tags.count - 1, max(0, i + step))]
+        } else {
+            selection = step > 0 ? tags[0] : tags[tags.count - 1]
         }
     }
 

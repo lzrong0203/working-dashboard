@@ -24,7 +24,6 @@ struct MainWindow: View {
                         .help("打開看板")
                 }
                 Button { store.selectNextNeedingYou() } label: { Label("下一個需要你的", systemImage: "exclamationmark.circle") }
-                    .keyboardShortcut("j")
                     .help("跳到下一個需要你的 session（⌘J）")
                     .disabled(store.waitingCount == 0)
                 Button { store.refresh() } label: { Label("重新整理", systemImage: "arrow.clockwise") }
@@ -51,9 +50,11 @@ struct Sidebar: View {
             if store.demo {
                 Label("示範模式：資料是假的，動作不會執行", systemImage: "theatermasks")
                     .sbFont(.caption1).foregroundStyle(.secondary)
+                    .selectionDisabled()
             }
             if let e = store.error {
                 Label(e, systemImage: "exclamationmark.triangle.fill").sbFont(.caption1).foregroundStyle(.red)
+                    .selectionDisabled()
             }
             if store.waitingCount > 0 {
                 Section {
@@ -65,37 +66,31 @@ struct Sidebar: View {
                 }
             }
             ForEach(store.allRealms, id: \.self) { realm in
-                let liveConvs = Set(store.externalSessions.map(\.conversation))
-                let chats = store.chats.filter { $0.realm == realm && $0.phase != .needsPermission
-                    && ($0.isAlive || !liveConvs.contains($0.conversation ?? "")) }
-                let sessions = store.externalSessions.filter { $0.realm == realm && !$0.isWaiting }
-                    .sorted { ($0.sortRank, -$0.statusSince) < ($1.sortRank, -$1.statusSince) }
-                Section {
-                    ForEach(chats) { c in ChatRow(chat: c).tag("chat:\(c.id)") }
-                    ForEach(sessions) { s in SessionRowView(session: s).tag("conv:\(s.conversation)") }
-                    let others = store.remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }
-                    ForEach(Array(Set(others.map(\.host))).sorted(), id: \.self) { host in
-                        HStack(spacing: 4) {
-                            Label("\(host)（其他機器，只能看）", systemImage: "desktopcomputer")
-                            if let at = store.staleHosts[host] {
-                                Text("· 連線中斷，資料是\(relativeTime(at))的").foregroundStyle(.orange)
+                let groups = store.hostGroups(realm)
+                Section(isExpanded: expanded("realm:\(realm)")) {
+                    ForEach(groups) { g in
+                        HostHeader(group: g, collapsed: store.isCollapsed(g.id)) { store.toggleCollapsed(g.id) }
+                        if !store.isCollapsed(g.id) {
+                            ForEach(g.chats) { c in ChatRow(chat: c).tag("chat:\(c.id)") }
+                            if g.local {
+                                ForEach(g.sessions) { s in SessionRowView(session: s).tag("conv:\(s.conversation)") }
+                            } else {
+                                ForEach(g.sessions) { s in RemoteRow(session: s).tag("remote:\(s.remoteId)") }
                             }
                         }
-                        .sbFont(.caption2).foregroundStyle(.secondary).padding(.top, 4)
-                        ForEach(others.filter { $0.host == host }) { s in RemoteRow(session: s).tag("remote:\(s.remoteId)") }
                     }
-                    if chats.isEmpty && sessions.isEmpty && others.isEmpty {
-                        Text("沒有 session").sbFont(.caption1).foregroundStyle(.tertiary)
+                    if groups.isEmpty {
+                        Text("沒有 session").sbFont(.caption1).foregroundStyle(.tertiary).selectionDisabled()
                     }
                 } header: {
                     HStack(spacing: 6) {
                         RealmBadge(realm: realm, label: store.state?.realmLabel(realm) ?? realm, compact: true)
-                        Text("\(chats.count + sessions.count + store.remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }.count)").foregroundStyle(.secondary)
+                        Text("\(groups.reduce(0) { $0 + $1.count })").foregroundStyle(.secondary)
                     }
                 }
             }
             if !store.parked.isEmpty {
-                Section("最近結束") {
+                Section("最近結束", isExpanded: expanded("parked")) {
                     ForEach(store.parked) { p in
                         HStack(spacing: 8) {
                             StatusGlyph(status: "stopped")
@@ -110,6 +105,46 @@ struct Sidebar: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    private func expanded(_ key: String) -> Binding<Bool> {
+        Binding(get: { !store.isCollapsed(key) }, set: { open in
+            if open { store.collapsed.remove(key) } else { store.collapsed.insert(key) }
+        })
+    }
+}
+
+/// A machine's heading inside a realm; click to fold its sessions away.
+struct HostHeader: View {
+    let group: Store.HostGroup
+    let collapsed: Bool
+    let toggle: () -> Void
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 5) {
+                Image(systemName: "chevron.right")
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 10)
+                Image(systemName: "desktopcomputer")
+                Text(group.local ? "\(group.host)（這台）" : "\(group.host)（其他機器，只能看）").lineLimit(1)
+                Text("\(group.count)").foregroundStyle(.tertiary)
+                if !group.local, let at = store.staleHosts[group.host] {
+                    Text("· 連線中斷，資料是\(relativeTime(at))的").foregroundStyle(.orange).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sbFont(.caption1)
+        .foregroundStyle(.secondary)
+        .padding(.top, 2)
+        .selectionDisabled()
+        .accessibilityLabel("\(group.host)，\(group.count) 個 session")
+        .accessibilityValue(collapsed ? "已收合" : "已展開")
+        .accessibilityHint("按一下\(collapsed ? "展開" : "收合")")
     }
 }
 
@@ -213,30 +248,103 @@ struct Placeholder: View {
     }
 }
 
+/// Per terminal session, kept while the app runs: unsent text, and which
+/// sessions have a send in flight (so leaving and coming back can't send twice).
+@MainActor final class TerminalOutbox: ObservableObject {
+    static let shared = TerminalOutbox()
+    var drafts: [String: String] = [:]
+    @Published private(set) var sending: Set<String> = []
+
+    func send(_ key: String, text: String, op: @escaping () async -> Result<Void, Error>) async -> Result<Void, Error> {
+        guard !sending.contains(key) else { return .failure(SBError("上一則還在送。")) }
+        sending.insert(key)
+        defer { sending.remove(key) }
+        let r = await op()
+        if case .success = r, drafts[key] == text { drafts[key] = nil }
+        return r
+    }
+}
+
 /// A session started outside the app (a terminal tab or `claude --bg`): its
-/// transcript, read-only, with ways to talk to it.
+/// transcript, with ways to talk to it.
 struct ExternalSessionView: View {
     let session: Session
     @EnvironmentObject var store: Store
     @State private var items: [ChatItem] = []
-    @State private var loadedSize: UInt64 = 0
+    @State private var tail: TranscriptTail?
     @State private var busy = false
     @State private var note: String?
+    @State private var sent: String?
+    @State private var draft = ""
+    @FocusState private var draftFocused: Bool
+    @ObservedObject private var outbox = TerminalOutbox.shared
 
     var body: some View {
         VStack(spacing: 0) {
             ConversationHeader(title: session.title, realm: session.realm, profile: session.profile, cwd: session.cwd,
                                status: session.status, statusText: session.statusText) { EmptyView() }
             Divider()
-            MessageList(items: items, working: session.status == "busy")
+            MessageList(items: items, working: session.status == "busy", memoryKey: session.conversation)
             actionBar
         }
-        .task(id: store.lastUpdate) { reload() }
+        .task(id: store.lastUpdate) { await reload() }
+        .onAppear { draft = outbox.drafts[session.conversation] ?? "" }
+        .onChange(of: draft) { outbox.drafts[session.conversation] = draft.isEmpty ? nil : draft }
+    }
+
+    /// Terminal sessions: what you type here goes into its Terminal tab.
+    private var canType: Bool { !session.isBackground && session.pid > 0 }
+    private var sendingHere: Bool { outbox.sending.contains(session.conversation) }
+    /// only while it's idle: a Return typed while it works could land on a permission prompt
+    private var idle: Bool { session.status == "idle" }
+    private var canSend: Bool {
+        canType && idle && !sendingHere && !busy && !store.demo && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    private var composerHint: String {
+        if session.isWaiting { return "它在等你批准，請先切到終端機處理" }
+        if !idle { return "它正在工作，停下來後才能從這裡送（要插話請切到終端機）" }
+        return "打字送進它的終端機分頁…（⌘↩ 送出）"
+    }
+
+    @ViewBuilder private var terminalComposer: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            PromptEditor(text: $draft, placeholder: composerHint,
+                         minHeight: 40, focused: $draftFocused, tint: realmColor(session.realm))
+                .frame(height: 70)
+                .disabled(session.isWaiting || sendingHere)
+            Button { sendToTerminal() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 26)) }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSend ? realmColor(session.realm) : Color.secondary.opacity(0.4))
+                .keyboardShortcut(.return, modifiers: .command)
+                .disabled(!canSend)
+                .help(idle ? "送到它的終端機分頁（⌘↩）" : "只有它閒置時能送：這時按下的 Enter 可能會選到權限選單的選項")
+                .accessibilityLabel("送到終端機")
+        }
+    }
+
+    private func sendToTerminal() {
+        guard canSend, let p = store.profile(session.profile) else { return }
+        let text = draft, key = session.conversation, sid = session.sessionId, pid = session.pid
+        outbox.drafts[key] = text
+        note = nil
+        sent = nil
+        Task {
+            let r = await outbox.send(key, text: text) { await Runner.sendToTerminal(sessionId: sid, pid: pid, profile: p, text: text) }
+            switch r {
+            case .success:
+                if draft == text { draft = "" }
+                sent = "已送到終端機"
+                store.refresh()
+            case .failure(let e):
+                note = e.localizedDescription
+            }
+        }
     }
 
     private var actionBar: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(explanation).sbFont(.callout).foregroundStyle(.secondary)
+            if canType { terminalComposer }
             HStack(spacing: 8) {
                 if session.isBackground {
                     Button { act { await take(fork: false) } } label: { Label("在總機接手", systemImage: "bubble.left.and.text.bubble.right") }
@@ -258,7 +366,8 @@ struct ExternalSessionView: View {
                     }
                 }
                 Spacer()
-                if busy { ProgressView().controlSize(.small) }
+                if let sent, note == nil { Label(sent, systemImage: "checkmark.circle.fill").sbFont(.caption1).foregroundStyle(.green) }
+                if busy || sendingHere { ProgressView().controlSize(.small) }
             }
             .disabled(busy || store.demo)
             if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).textSelection(.enabled) }
@@ -272,20 +381,24 @@ struct ExternalSessionView: View {
             return session.isWaiting ? "它在背景等你回覆。用「在終端機打開」回覆權限，或接手到總機（那個待批准的動作會取消）。"
                 : "這是背景執行的 session。接手後就能在這裡直接對話。"
         }
-        return session.isWaiting ? "它在終端機裡等你回覆。切過去回覆，或用網頁接手。"
-            : "這個 session 開在終端機裡。要在這裡對話：在那邊打 /exit，它會移到左邊的「最近結束」，再按「在總機接著做」；或者分出一份在這裡接著聊。"
+        return session.isWaiting ? "它在終端機裡等你批准或回答問題。請切過去處理（或用網頁接手）；這時不能從這裡送字，免得誤選選項。"
+            : "這個 session 開在終端機裡。它閒置時，在下面打字會直接送進那個 Terminal 分頁，跟你在那裡打字一樣；要批准權限或插話時請切到終端機。"
     }
 
-    private func reload() {
-        // the reported path, while it still exists; otherwise look it up again
-        let known = session.transcript.isEmpty || !FileManager.default.fileExists(atPath: session.transcript)
-            ? nil : URL(fileURLWithPath: session.transcript)
-        guard let url = known ?? store.profile(session.profile).flatMap({ Transcript.file(configDir: $0.configDir, sessionId: session.sessionId) })
-        else { return }
-        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-        guard size != loadedSize else { return }
-        loadedSize = size
-        items = Transcript.load(url, maxBytes: 600_000)
+    /// Reads only what was appended since last time, off the main thread.
+    private func reload() async {
+        if store.demo { items = Demo.transcript(for: session); return }
+        // look again when wd reports another path, or the file went away
+        if let t = tail, (!session.transcript.isEmpty && session.transcript != t.url.path)
+            || !FileManager.default.fileExists(atPath: t.url.path) {
+            tail = nil
+        }
+        if tail == nil {
+            guard let url = await Transcript.locate(reported: session.transcript, configDir: store.profile(session.profile)?.configDir,
+                                                    sessionId: session.sessionId) else { return }
+            tail = TranscriptTail(url: url)
+        }
+        if let new = await tail?.refresh() { items = new }
     }
 
     private func take(fork: Bool) async {
@@ -314,7 +427,7 @@ struct ParkedView: View {
             ConversationHeader(title: parked.title, realm: parked.realm, profile: parked.profile, cwd: parked.cwd,
                                status: "stopped", statusText: "已停止 \(parked.stoppedAt.map(relativeTime) ?? "")") { EmptyView() }
             Divider()
-            MessageList(items: items)
+            MessageList(items: items, memoryKey: parked.id)
             HStack {
                 Text("這個 session 已經結束，對話還在。").sbFont(.callout).foregroundStyle(.secondary)
                 Spacer()
@@ -330,9 +443,9 @@ struct ParkedView: View {
             if let note { Text(note).sbFont(.caption1).foregroundStyle(.red).padding(.bottom, 8) }
         }
         .task {
-            if let p = store.profile(parked.profile), let url = Transcript.file(configDir: p.configDir, sessionId: parked.sessionId) {
-                items = Transcript.load(url, maxBytes: 600_000)
-            }
+            guard let url = await Transcript.locate(reported: "", configDir: store.profile(parked.profile)?.configDir,
+                                                    sessionId: parked.sessionId) else { return }
+            items = await TranscriptTail(url: url).refresh() ?? []
         }
     }
 }

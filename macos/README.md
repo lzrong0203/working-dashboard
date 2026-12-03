@@ -4,8 +4,9 @@
 
 > A native macOS app for people who run several Claude Code sessions at once:
 > see every session (terminal, background, or started here), talk to them in a
-> native chat view, approve permission requests with one click, and dispatch
-> new work under any of your Claude accounts. Local only. UI in 繁體中文.
+> native chat view (or type straight into a session's Terminal tab), approve
+> permission requests with one click, and dispatch new work under any of your
+> Claude accounts. Local only. UI in 繁體中文.
 
 ![總機主視窗：左邊是所有 session，右邊是對話與權限請求](docs/main-window.png)
 
@@ -13,8 +14,9 @@
 
 ## 它能做什麼
 
-- **一眼看完所有 session**：不管是在終端機開的、背景跑的、還是在總機裡開的，都列在左邊。等你的排最上面。個人和公司帳號用不同的顏色和圖示（房子／大樓）分開，不會搞混。
+- **一眼看完所有 session**：不管是在終端機開的、背景跑的、還是在總機裡開的，都列在左邊。等你的排最上面。個人和公司帳號用不同的顏色和圖示（房子／大樓）分開，不會搞混；每一邊再依機器分組，用不到的可以收起來。
 - **直接對話**：在總機裡和 Claude 來回說話，看得到它讀了哪些檔、跑了哪些指令。工具呼叫收成一行，想看細節再點開。
+- **對終端機裡的 session 說話**：它閒置時不用切過去，在總機打字，按送出就會打進它的 Terminal 分頁，跟你在那裡打字一樣。
 - **批准權限、回答問題**：Claude 要改檔或跑指令時，輸入框上方會出現卡片，讓你允許或拒絕；它問你問題時，直接點選項回答。
 - **派新工作**：選帳號、選資料夾、寫下要做的事。可以在總機裡對話，也可以丟到背景，關掉總機它還會繼續。
 - **接手別處開的 session**：背景工作、終端機裡的 session、已經結束的對話，都能接到總機繼續。
@@ -28,20 +30,14 @@
 
 ## 需要什麼
 
-- macOS 15 以上
+- macOS 15 以上（Apple Silicon 或 Intel 都可以）
 - [Claude Code](https://docs.claude.com/en/docs/claude-code)，而且已經登入（在終端機打 `claude` 能用）
 - `wd`：本專案的指令列工具，總機用它讀取這台電腦上的 session
-- Xcode Command Line Tools，用來編譯總機；不需要完整的 Xcode
+- 自己編譯的話，還要 Xcode Command Line Tools；不需要完整的 Xcode
 
 ## 安裝（約 5 分鐘）
 
-1. 安裝 Command Line Tools（裝過就跳過）：
-
-   ```sh
-   xcode-select --install
-   ```
-
-2. 安裝 [uv](https://docs.astral.sh/uv/)（裝過就跳過），再用它安裝 `wd`：
+1. 安裝 [uv](https://docs.astral.sh/uv/)（裝過就跳過），再用它安裝 `wd`：
 
    ```sh
    brew install uv        # 或照 uv 官網的安裝方式
@@ -49,17 +45,26 @@
    wd sessions            # 會列出這台電腦上正在跑的 session
    ```
 
-3. 下載原始碼並編譯總機：
+2. 安裝總機，兩種方式選一種：
+
+   **下載（較快）**：到 [Releases](https://github.com/lzrong0203/working-dashboard/releases) 下載最新的 `Switchboard-x.y.z.zip`，解壓縮後把 `Switchboard.app` 拖到「應用程式」或 `~/Applications`。
+   這個版本沒有經過 Apple 公證，第一次打開時 macOS 會說「無法確認」，請按「完成」，再到「系統設定 › 隱私權與安全性」最下面按「仍要打開」（Open Anyway）。也可以在終端機跑：
 
    ```sh
+   xattr -dr com.apple.quarantine ~/Applications/Switchboard.app
+   ```
+
+   **自己編譯**：
+
+   ```sh
+   xcode-select --install # 裝過就跳過
    git clone https://github.com/lzrong0203/working-dashboard
    cd working-dashboard
    macos/build.sh         # 編好後裝到 ~/Applications/Switchboard.app
-   open ~/Applications/Switchboard.app
    ```
 
-4. 總機的主視窗會打開，選單列和 Dock 也會出現它的圖示，之後可以用 ⌘Tab 切換過來。第一次打開時，macOS 會問能不能發通知，請按「允許」。
-5. 點圖示 → 右上角齒輪 → 勾「登入時開啟總機」，以後開機就會自動出現。
+3. 打開總機（`open ~/Applications/Switchboard.app`）。主視窗會打開，選單列和 Dock 也會出現它的圖示，之後可以用 ⌘Tab 切換過來。第一次打開時，macOS 會問能不能發通知，請按「允許」。
+4. 點圖示 → 右上角齒輪 → 勾「登入時開啟總機」，以後開機就會自動出現。
 
 只用一個 Claude 帳號的話，到這裡就裝完了，不用任何設定。
 
@@ -96,7 +101,10 @@ work = "公司"
 ### 看狀態
 
 - **選單列**：點圖示會看到「需要你」的清單和每個帳號的概況，點任何一列就會打開總機主視窗。
-- **主視窗**：左邊依「需要你／各帳號／最近結束」分組，右邊顯示選到的 session。
+- **主視窗**：左邊依「需要你／個人／公司／最近結束」分組，個人和公司底下再依機器分（「這台」和其他機器），右邊顯示選到的 session。
+  - 點機器那一行可以把它收起來，再點一次展開；滑鼠移到「個人」「公司」標題上，右邊會出現收合的箭頭。收合的狀態會記住。
+  - 點過左邊的清單後，用 **↑ ↓** 換 session。不管游標在哪裡，**⌥⌘↑ / ⌥⌘↓** 都能換到上一個／下一個（收起來的會跳過）。
+  - 切到別的 session 再回來，會回到你剛才捲到的位置；很長的對話先顯示最近 150 則，要看更早的按最上面的「顯示更早的…」。
 
 session 的狀態有四種：
 
@@ -122,6 +130,18 @@ session 的狀態有四種：
 
 Claude 工作時，標題列會出現「停止這一輪」（⌘.），按下去會中斷它手上的事，對話會保留。你往上捲看舊內容時，畫面不會自己跳回底部，有新內容時會出現「↓ 新訊息」按鈕。
 
+### 對終端機裡的 session 說話
+
+![終端機裡的 session：上面是對話紀錄，下面的輸入框會把字打進它的 Terminal 分頁](docs/terminal.png)
+
+選左邊一個開在終端機裡、正在閒置的 session，在下面的輸入框打字，按 **⌘↩**。總機會把這段字打進它所在的 Terminal 分頁再按 Enter，跟你在那裡打字一模一樣；它的回覆會出現在上面的對話紀錄。多行的內容會當成一則訊息送出。
+
+- 第一次送出時，macOS 會問能不能讓總機控制 Terminal，請按「好」。
+- **只有它閒置時才能送**。它在工作或在等你批准時，輸入框會停用：這時按下的 Enter 可能剛好落在權限選單上，等於替你按了「允許」。要插話或批准，請按「切到終端機」。
+- 送出前總機會再確認一次：它還是同一個 session、還在閒置、而且是那個分頁前景正在跑的程式（例如被 Ctrl+Z 暫停時就不送，免得字打進 shell）。
+- 如果你在那個 Terminal 分頁裡已經打了一半的字，送出的內容會接在後面。
+- 目前只支援 macOS 內建的 Terminal。
+
 ### 批准權限
 
 Claude 想改檔、跑指令或上網時，輸入框上方會出現橘色卡片，寫明它要做什麼。如果是跑指令，會完整列出那一行指令。
@@ -141,7 +161,7 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
 | 這個 session… | 在總機可以 |
 |---|---|
 | 在背景執行（`claude --bg`） | **在總機接手**：先停下背景執行，在總機接著對話（同一段對話） |
-| 開在終端機裡 | **切到終端機**：跳到那個 Terminal 分頁<br>**網頁接手**：在 claude.ai 上打字（要開 Remote Control）<br>**分出一份接著聊**：複製到目前為止的對話，在總機繼續，終端機那邊不受影響 |
+| 開在終端機裡 | **直接打字**：送進它的 Terminal 分頁（見上一節）<br>**切到終端機**：跳到那個 Terminal 分頁，批准權限時用<br>**網頁接手**：在 claude.ai 上打字（要開 Remote Control）<br>**分出一份接著聊**：複製到目前為止的對話，在總機繼續，終端機那邊不受影響 |
 | 已經結束（列在「最近結束」） | **在總機接著做** |
 
 想把終端機裡的 session 完整搬進總機：在那邊打 `/exit`，它會移到左邊的「最近結束」，再按「在總機接著做」。
@@ -151,6 +171,8 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
 | 按鍵 | 動作 |
 |---|---|
 | ⌘N | 派新工作 |
+| ↑ / ↓ | （點過左邊清單後）換上一個／下一個 session |
+| ⌥⌘↑ / ⌥⌘↓ | 在任何地方換上一個／下一個 session |
 | ⌘J | 跳到下一個需要你的 session |
 | ⌘↩ | 送出訊息 |
 | ⌘. | 停止這一輪 |
@@ -171,7 +193,7 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
 
 - **只在這台電腦上運作**：總機不開任何連線埠，也不經過任何伺服器。唯一的對外連線是 Claude Code 本身連到 Anthropic。
 - **帳號不會混用**：每個帳號用自己的設定資料夾啟動；派工和接手時，畫面上都會標出是哪一邊的帳號。
-- **不替你在終端機打字**：「切到終端機」只會把分頁切到前面。
+- **只在你按送出時才在終端機打字**：送出的就是你在輸入框寫的字；只在它閒置、而且確定是它在接收輸入時才送，免得誤選權限選項或打進 shell。「切到終端機」只會把分頁切到前面。
 - **紀錄檔不寫指令內容**：`~/Library/Logs/Switchboard.log` 只記錄什麼時候、在哪個資料夾、用哪個帳號開了什麼，以及結果。
 - **登入 Mac 就是驗證**：總機不另外要密碼或指紋。離開座位時請鎖定螢幕。
 
@@ -189,8 +211,8 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
 **收不到通知**
 到「系統設定 › 通知 › 總機」打開通知。
 
-**「切到終端機」沒反應**
-到「系統設定 › 隱私權與安全性 › 自動化」，允許總機控制 Terminal。這個功能目前只支援 macOS 內建的 Terminal。
+**「切到終端機」沒反應，或字送不進終端機**
+到「系統設定 › 隱私權與安全性 › 自動化」，允許總機控制 Terminal。這兩個功能目前只支援 macOS 內建的 Terminal。
 
 **看不到其他機器的 session**
 其他機器的 session 是從 working-dashboard 的 hub 讀來的，要先架好 hub，並在設定檔設定 `view_port`。只用總機的話，只會看到這台電腦的 session。
@@ -212,6 +234,7 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
 ## 給開發者
 
 - **原始碼**：`macos/Switchboard/`，SwiftUI，沒有第三方套件。
+- **發版**：`macos/release.sh` 會編出 Apple Silicon 和 Intel 都能跑的 `Switchboard.app`，壓成 `macos/dist/Switchboard-<版本>.zip`，並印出 SHA-256。版本號在 `Info.plist` 的 `CFBundleShortVersionString`。
   - `Chat.swift`：對話引擎。
   - `Transcript.swift`：解析對話紀錄。
   - `Runner.swift`：執行 `wd` 和 `claude`。
@@ -222,7 +245,10 @@ Claude 需要你決定時（例如二選一），卡片上會列出選項，點�
   ~/Applications/Switchboard.app/Contents/MacOS/Switchboard --demo --open main
   ```
 
-  只用假資料、不執行任何東西，適合截圖或試用介面。
+  只用假資料、不執行任何東西，適合截圖或試用介面。加 `--select 'conv:personal|d3'` 可以直接選到某一列。
+- **自我測試**：
+  - `--selftest <資料夾> [帳號]`：實際跑一次對話引擎（回覆一句、拒絕一個寫檔請求），通過時印出 `SELFTEST PASSED`。
+  - `--selftest-terminal <sessionId>`：對一個開在 Terminal 裡的 session 送兩行字，確認它收到一則訊息並回覆。請先開一個測試用的 session。
 - **對話怎麼接**：用 Claude Code 的串流 JSON 模式，也就是 Agent SDK 用的那一套。
 
   ```

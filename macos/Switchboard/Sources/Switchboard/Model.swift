@@ -93,7 +93,7 @@ struct Session: Decodable, Identifiable, Hashable {
         key = "demo/\(profile)/\(sessionId)"
         self.profile = profile
         self.realm = realm
-        pid = 0
+        pid = kind == "interactive" ? 1 : 0  // a terminal session needs a pid to show its composer
         self.sessionId = sessionId
         self.name = name
         self.kind = kind

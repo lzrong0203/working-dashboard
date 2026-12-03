@@ -264,6 +264,91 @@ enum Runner {
         return .failure(SBError(r.text.contains("-1743") ? "macOS 沒有允許總機控制 Terminal。到「系統設定 › 隱私權與安全性 › 自動化」打開。" : String(r.text.prefix(200))))
     }
 
+    /// Types a message into the Terminal tab a session runs in, exactly as if
+    /// you typed it there (Return included). Only while the session is idle and
+    /// in the foreground of its tab: at a permission or question prompt that
+    /// Return would pick an option, and with the session suspended it would go
+    /// to the shell. The checks run right before typing, after Terminal access
+    /// (whose first-use macOS dialog can take a while) is settled.
+    static func sendToTerminal(sessionId: String, pid: Int, profile: ProfileInfo, text: String) async -> Result<Void, Error> {
+        let payload = terminalPayload(text)
+        guard !payload.isEmpty else { return .failure(SBError("沒有要送的內容。")) }
+        let env = baseEnv(path: toolchain.path)
+        let ps = await run("/bin/ps", ["-o", "tty=", "-p", String(pid)], env: env, timeout: 5)
+        let tty = ps.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ps.ok, !tty.isEmpty, tty != "??" else { return .failure(SBError("它不在終端機裡，或已經結束了。")) }
+        // 1. find the tab (this is where macOS asks for Terminal access the first time)
+        let find = await run("/usr/bin/osascript", ["-e", terminalScript(send: false), "/dev/\(tty)"], env: env, timeout: 120)
+        if !(find.ok && find.out.contains("ok")) { return .failure(terminalError(find, tty: tty)) }
+        // 2. the session itself, now: same process, idle, and owning the terminal's foreground
+        if let why = await terminalNotReady(sessionId: sessionId, pid: pid, profile: profile) { return .failure(SBError(why)) }
+        // 3. type it
+        let r = await run("/usr/bin/osascript", ["-e", terminalScript(send: true), "/dev/\(tty)", payload], env: env, timeout: 10)
+        guard r.ok && r.out.contains("ok") else { return .failure(terminalError(r, tty: tty)) }
+        Log.write("sent to terminal session=\(sessionId) chars=\(payload.count)")
+        return .success(())
+    }
+
+    /// The text as it will be typed: only characters that would steer the
+    /// terminal are removed (C0/C1 controls other than tab and newline, DEL);
+    /// several lines or a tab go in as one bracketed paste, so a line break
+    /// doesn't send early and a tab isn't taken as a key. Empty if nothing is left.
+    static func terminalPayload(_ text: String) -> String {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let kept = String(String.UnicodeScalarView(normalized.unicodeScalars.filter { u in
+            u == "\n" || u == "\t" || !(u.value < 0x20 || (0x7F...0x9F).contains(u.value))
+        }))
+        guard !kept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
+        return kept.contains("\n") || kept.contains("\t") ? "\u{1B}[200~\(kept)\u{1B}[201~" : kept
+    }
+
+    /// Why a terminal session can't take typed input right now (nil when it can):
+    /// read from its own status file and the terminal's foreground process group.
+    private static func terminalNotReady(sessionId: String, pid: Int, profile: ProfileInfo) async -> String? {
+        let file = URL(fileURLWithPath: (profile.configDir as NSString).expandingTildeInPath)
+            .appendingPathComponent("sessions").appendingPathComponent("\(pid).json")
+        guard let data = try? Data(contentsOf: file),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              info["sessionId"] as? String == sessionId else { return "這個 session 已經結束或換了，沒有送出。" }
+        switch info["status"] as? String ?? "" {
+        case "idle": break
+        case "waiting": return "它正在等你回覆權限或問題，請切到終端機處理，這則沒有送出。"
+        case "busy": return "它正在工作。等它停下來再送；要插話請切到終端機。這則沒有送出。"
+        case let other: return "它現在不在等輸入（\(other)），這則沒有送出。"
+        }
+        let ps = await run("/bin/ps", ["-o", "pgid=,tpgid=", "-p", String(pid)], env: baseEnv(path: toolchain.path), timeout: 5)
+        let ids = ps.out.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard ps.ok, ids.count == 2, ids[0] == ids[1] else {
+            return "它現在不在那個終端機分頁的前景（可能被暫停了），這則沒有送出。"
+        }
+        return nil
+    }
+
+    private static func terminalScript(send: Bool) -> String {
+        """
+        on run argv
+          set target to item 1 of argv
+          tell application "Terminal"
+            repeat with w in windows
+              repeat with t in tabs of w
+                if tty of t is target then
+                  \(send ? "do script (item 2 of argv) in t" : "")
+                  return "ok"
+                end if
+              end repeat
+            end repeat
+          end tell
+          return "missing"
+        end run
+        """
+    }
+
+    private static func terminalError(_ r: RunResult, tty: String) -> Error {
+        if r.out.contains("missing") { return SBError("在 Terminal 裡找不到它的分頁（\(tty)），可能開在別的終端機程式。") }
+        return SBError(r.text.contains("-1743") ? "macOS 沒有允許總機控制 Terminal。到「系統設定 › 隱私權與安全性 › 自動化」打開。"
+                       : String(r.text.prefix(200)))
+    }
+
     /// Opens the session's Remote Control page in the browser profile set for
     /// its realm ([view] browser + browser_profiles, as wd's opener does).
     /// Returns an error message, or nil when it opened. A realm with a browser

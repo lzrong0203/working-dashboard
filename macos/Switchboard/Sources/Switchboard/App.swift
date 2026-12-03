@@ -72,6 +72,12 @@ struct SwitchboardApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("派新工作…") { NotificationCenter.default.post(name: .openDispatch, object: nil) }.keyboardShortcut("n")
             }
+            CommandMenu("前往") {
+                Button("上一個 session") { delegate.store.selectAdjacent(-1) }.keyboardShortcut(.upArrow, modifiers: [.command, .option])
+                Button("下一個 session") { delegate.store.selectAdjacent(1) }.keyboardShortcut(.downArrow, modifiers: [.command, .option])
+                Divider()
+                Button("下一個需要你的") { delegate.store.selectNextNeedingYou() }.keyboardShortcut("j")
+            }
         }
         .defaultSize(width: 1100, height: 720)
         .defaultLaunchBehavior(Launch.opens("main") ? .presented : .suppressed)

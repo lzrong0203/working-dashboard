@@ -24,7 +24,8 @@ struct ConversationView: View {
                     .accessibilityLabel("更多")
             }
             Divider()
-            MessageList(items: chat.items, streaming: chat.streaming, working: chat.phase == .working)
+            MessageList(items: chat.items, streaming: chat.streaming, working: chat.phase == .working,
+                        memoryKey: chat.conversation ?? "chat:\(chat.id)")
             if let p = chat.permission {
                 Group {
                     if p.rawTool == "AskUserQuestion" || p.tool == "AskUserQuestion" {
@@ -42,10 +43,9 @@ struct ConversationView: View {
             }
             composer
         }
-        .onAppear {
-            chat.unread = false
-            composerFocused = true
-        }
+        // the composer isn't focused on appear: arrow keys stay with the sidebar
+        // so you can move between sessions; click the box (or Tab) to type
+        .onAppear { chat.unread = false }
     }
 
     @ViewBuilder private var composer: some View {
@@ -136,27 +136,53 @@ struct ConversationHeader<Actions: View>: View {
     }
 }
 
+/// Where each conversation was scrolled to, so leaving it and coming back
+/// returns to the same place (kept while the app runs).
+@MainActor enum ScrollMemory {
+    struct Spot { var top: String?; var start: String?; var atBottom: Bool }
+    static var spots: [String: Spot] = [:]
+}
+
 struct MessageList: View {
     let items: [ChatItem]
     var streaming: String = ""
     var working: Bool = false
+    /// conversation key for ScrollMemory
+    var memoryKey: String?
     @State private var atBottom = true
+    /// first row drawn; older rows sit behind a button. Pinned to a row (not
+    /// "the last N"), so new output doesn't slide what you're reading.
+    @State private var startId: String?
+    /// top visible row, tracked for ScrollMemory
+    @State private var topId: String?
+    @State private var placed = false
+    static let page = 150
 
     var body: some View {
         let results = Dictionary(items.filter { $0.kind == .toolResult }.map { ($0.tool, $0) }, uniquingKeysWith: { a, _ in a })
         let toolIds = Set(items.filter { $0.kind == .toolUse }.map(\.id))
+        // a result is shown inside its tool call
+        let rows = items.filter { !($0.kind == .toolResult && toolIds.contains($0.tool)) }
+        // a pinned start that aged out of the buffer falls back to the oldest row
+        // kept, not to the newest page (which could hide what you're reading)
+        let start = startId.map { id in rows.firstIndex { $0.id == id } ?? 0 } ?? max(0, rows.count - Self.page)
+        let visible = rows[start...]
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                // a plain VStack, not a lazy one: a lazy stack keeps re-estimating
+                // the heights of long text rows and, with text selected, never
+                // settles (main thread at 100%, spinning cursor)
+                VStack(alignment: .leading, spacing: 12) {
                     if items.isEmpty && streaming.isEmpty && !working {
                         Text("還沒有對話內容。").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.top, 40)
                     }
-                    ForEach(items) { item in
-                        if item.kind == .toolResult && toolIds.contains(item.tool) {
-                            EmptyView()  // shown inside its tool call
-                        } else {
-                            ItemRow(item: item, result: item.kind == .toolUse ? results[item.id] : nil)
-                        }
+                    if start > 0 {
+                        Button("顯示更早的 \(min(Self.page, start)) 則") { startId = rows[max(0, start - Self.page)].id }
+                            .buttonStyle(.link)
+                            .frame(maxWidth: .infinity)
+                    }
+                    ForEach(visible) { item in
+                        ItemRow(item: item, result: item.kind == .toolUse ? results[item.id] : nil)
                     }
                     if !streaming.isEmpty {
                         AssistantText(text: streaming).opacity(0.85)
@@ -168,9 +194,12 @@ struct MessageList: View {
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
+                .scrollTargetLayout()
                 .padding(16)
                 .textSelection(.enabled)
             }
+            // keeps the top row in place when earlier rows are added above, and reports it
+            .scrollPosition(id: $topId, anchor: .top)
             // follow new output only while you're at the bottom; scrolled up, show a jump button
             .onScrollGeometryChange(for: Bool.self) { g in
                 g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 40
@@ -185,10 +214,40 @@ struct MessageList: View {
                         .padding(12)
                 }
             }
-            .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-            .onChange(of: items.count) { if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onAppear { place(rows, proxy) }
+            // the last row, not the count: a long transcript keeps a fixed number of rows
+            .onChange(of: items.last?.id) {
+                guard placed else { place(rows, proxy); return }
+                guard atBottom else { return }
+                // following along at the bottom: don't let the drawn rows grow without limit
+                if rows.count - start > 2 * Self.page { startId = rows[rows.count - Self.page].id }
+                proxy.scrollTo("bottom", anchor: .bottom)
+            }
             .onChange(of: streaming.count / 200) { if atBottom { proxy.scrollTo("bottom", anchor: .bottom) } }
+            .onChange(of: topId) { remember() }
+            .onChange(of: atBottom) { remember() }
         }
+    }
+
+    /// First time there are rows: back to where you were, or the newest page.
+    private func place(_ rows: [ChatItem], _ proxy: ScrollViewProxy) {
+        guard !placed, !rows.isEmpty else { return }
+        placed = true
+        if let key = memoryKey, let spot = ScrollMemory.spots[key], !spot.atBottom,
+           let top = spot.top, let topIndex = rows.firstIndex(where: { $0.id == top }) {
+            let saved = spot.start.flatMap { s in rows.firstIndex { $0.id == s } } ?? topIndex
+            startId = rows[min(saved, topIndex)].id
+            atBottom = false
+            DispatchQueue.main.async { proxy.scrollTo(top, anchor: .top) }
+        } else {
+            startId = rows[max(0, rows.count - Self.page)].id
+            DispatchQueue.main.async { proxy.scrollTo("bottom", anchor: .bottom) }
+        }
+    }
+
+    private func remember() {
+        guard placed, let key = memoryKey else { return }
+        ScrollMemory.spots[key] = .init(top: topId, start: startId, atBottom: atBottom)
     }
 }
 
