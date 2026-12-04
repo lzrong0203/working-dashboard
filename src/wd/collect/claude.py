@@ -60,25 +60,27 @@ TURN_WINDOW = 8 * 1024 * 1024  # how far back a sender looks for the last turn r
 
 def turn_marker(line: bytes) -> bool | None:
     """What one complete transcript line says about the main thread:
-    True  -- Claude Code's end-of-turn record with background agents still
-             running (the status stays busy, but the prompt takes input);
+    True  -- Claude Code's end-of-turn record with background agents or a
+             workflow still running (the status stays busy, but the prompt
+             takes input);
     False -- a main-thread message: a turn is under way (or just ended with
              nothing in the background, when the status says idle anyway);
-    None  -- says nothing (bookkeeping, sidechain, an end record without
-             background agents -- Claude Code also writes those late, after
+             also any candidate line that can't be parsed (play safe);
+    None  -- says nothing (bookkeeping, sidechain, an end record with nothing
+             in the background -- Claude Code also writes those late, after
              the next turn has started)."""
     if b'"turn_duration"' not in line and b'"user"' not in line and b'"assistant"' not in line:
         return None  # cheap prefilter; the decision below reads the real top-level fields
     try:
         d = json.loads(line)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return None
+        return False
     if not isinstance(d, dict) or d.get("isSidechain"):
         return None
     t = d.get("type")
     if t == "system" and d.get("subtype") == "turn_duration":
-        n = d.get("pendingBackgroundAgentCount")
-        return True if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+        pending = [d.get("pendingBackgroundAgentCount"), d.get("pendingWorkflowCount")]
+        return True if any(isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in pending) else None
     return False if t in ("user", "assistant") else None
 
 
@@ -339,13 +341,15 @@ class TailState:
     first_ts: int = 0  # first timestamp in the transcript
     last_ts: int = 0  # latest timestamp seen while reading
     turn_ended: bool = False  # the last turn is over, background agents still running (see turn_marker)
+    appending: bool = False  # a record is half written at the end (judge again next poll)
 
 
 class TranscriptTail:
     """Incrementally extracts summary fields from one transcript file."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, ambiguous: bool = False):
         self.path = path
+        self.ambiguous = ambiguous  # the session has other transcript copies here: no turn verdict
         self.state = TailState()
 
     def update(self) -> TailState:
@@ -377,6 +381,7 @@ class TranscriptTail:
             st.turn_ended = False  # what we skipped may have started a turn
         # keep an unterminated last line for the next poll
         end = chunk.rfind(b"\n")
+        st.appending = bool(chunk[end + 1 :].strip())
         if end < 0:
             return st
         consumed = chunk[: end + 1]
@@ -439,14 +444,14 @@ class TranscriptTail:
             st.git_branch = str(d["gitBranch"])
 
 
-def _detail(entry: dict, tail: TailState | None) -> str:
+def _detail(entry: dict, turn_over: bool) -> str:
     """What a waiting session waits for; "background" for a session whose status
     says busy but whose turn has ended (background agents still running): it is
     at its prompt and takes input."""
     status = entry.get("status")
     if status == "waiting":
         return str(entry.get("waitingFor") or "")
-    if status == "busy" and tail is not None and tail.turn_ended:
+    if status == "busy" and turn_over:
         return "background"
     return ""
 
@@ -538,11 +543,17 @@ class ClaudeCollector:
             hits = list((self.config_dir / "projects").glob(f"*/{session_id}.jsonl"))
             if not hits:
                 return None
-            tail = self._tails[session_id] = TranscriptTail(hits[0])
+            ambiguous = len({os.path.realpath(h) for h in hits}) > 1
+            tail = self._tails[session_id] = TranscriptTail(hits[0], ambiguous)
         try:
             return tail.update()
         except Exception:  # an unreadable transcript costs that session its summary, nothing more
             return tail.state
+
+    def turn_over(self, session_id: str) -> bool:
+        tail = self._tails.get(session_id)
+        st = tail.state if tail else None
+        return bool(tail and not tail.ambiguous and st.turn_ended and not st.appending)
 
     def transcript_path(self, session_id: str) -> str:
         """The transcript file found for a session ("" if none yet)."""
@@ -607,7 +618,7 @@ class ClaudeCollector:
                     kind=str(d.get("kind", "interactive")),
                     status=str(d.get("status", "unknown")),
                     status_since=int(d.get("statusUpdatedAt") or d.get("updatedAt") or 0),
-                    status_detail=_detail(d, t),
+                    status_detail=_detail(d, self.turn_over(sid)),
                     updated_at=int(d.get("updatedAt") or 0),
                     started_at=int(d.get("startedAt") or 0),
                     version=str(d.get("version", "")),

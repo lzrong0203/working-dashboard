@@ -318,6 +318,12 @@ class TurnTest(unittest.TestCase):
         # an end record without background agents says nothing (Claude Code also writes them late)
         self.assertIsNone(turn_marker(_line({**TURN_END, "pendingBackgroundAgentCount": 0})))
         self.assertIsNone(turn_marker(_line({k: v for k, v in TURN_END.items() if k != "pendingBackgroundAgentCount"})))
+        self.assertIs(turn_marker(_line({**TURN_END, "pendingBackgroundAgentCount": 1})), True)  # one agent
+        # only a workflow left in the background
+        wf = {k: v for k, v in TURN_END.items() if k != "pendingBackgroundAgentCount"}
+        self.assertIs(turn_marker(_line({**wf, "pendingWorkflowCount": 1})), True)
+        self.assertIsNone(turn_marker(_line({**TURN_END, "pendingBackgroundAgentCount": True})))  # not a count
+        self.assertIs(turn_marker(b'{"type":"user","message":{"broken'), False)  # unreadable candidate: play safe
         # the real top-level fields decide, not text that looks like them
         tool = {"parentUuid": "c", "isSidechain": False, "type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "tool_use", "name": "X", "input": {"type": "system", "subtype": "turn_duration", "pendingBackgroundAgentCount": 1}}]}}
@@ -352,16 +358,24 @@ class TurnTest(unittest.TestCase):
         self.write(f, TURN_USER, TURN_ASSISTANT, TURN_END)
         tail = TranscriptTail(f)
         self.assertTrue(tail.update().turn_ended)
-        self.assertEqual(_detail({"status": "busy"}, tail.state), "background")
-        self.assertEqual(_detail({"status": "idle"}, tail.state), "")
-        self.assertEqual(_detail({"status": "waiting", "waitingFor": "permission"}, tail.state), "permission")
+        self.assertEqual(_detail({"status": "busy"}, True), "background")
+        self.assertEqual(_detail({"status": "busy"}, False), "")
+        self.assertEqual(_detail({"status": "idle"}, True), "")
+        self.assertEqual(_detail({"status": "waiting", "waitingFor": "permission"}, True), "permission")
         with open(f, "ab") as h:  # read incrementally: a new turn starts
             h.write(_line(TURN_USER) + b"\n")
         self.assertFalse(tail.update().turn_ended)
-        self.assertEqual(_detail({"status": "busy"}, tail.state), "")
         with open(f, "ab") as h:
             h.write(_line(TURN_END) + b"\n")
         self.assertTrue(tail.update().turn_ended)
+        with open(f, "ab") as h:  # half a record: wait for the rest
+            h.write(b'{"parentUuid":')
+        st = tail.update()
+        self.assertTrue(st.appending)
+        with open(f, "ab") as h:
+            h.write(b'null,"type":"queue-operation"}\n')
+        st = tail.update()
+        self.assertEqual((st.turn_ended, st.appending), (True, False))
         # a new turn, then so much bookkeeping that the tail skips ahead past it
         filler = _line({**DATA_FLOW, "pad": "x" * 4000}) + b"\n"
         with open(f, "ab") as h:
@@ -392,6 +406,9 @@ class TermTypeTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.same = True
+        o = mock.patch.object(termtype, "_owner", lambda pid: self.dir)  # the session runs with self.dir
+        o.start()
+        self.addCleanup(o.stop)
 
     def status(self, **kw):
         d = {"pid": 42, "sessionId": "s1", "status": "idle", "tmux": "main:@1.%7", **kw}
@@ -440,28 +457,29 @@ class TermTypeTest(unittest.TestCase):
         d.mkdir(parents=True, exist_ok=True)
         (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
 
-    def test_newest_transcript_copy_decides(self):
-        # another profile holds an old copy of the session that ended with background agents
+    def test_other_copies_never_speak_for_the_session(self):
         from wd.termtype import RETRY, OK
+        # another profile's old copy that ended with background agents is not looked at
         old = self.dir / "old" / "projects" / "-proj"
         old.mkdir(parents=True)
         (old / "s1.jsonl").write_text(json.dumps(TURN_END, separators=(",", ":")) + "\n")
-        os.utime(old / "s1.jsonl", (1, 1))
         self.status(status="busy")
-        self.transcript(TURN_END, TURN_USER)  # the live copy: working
-        from wd.termtype import type_into
-        run = lambda: type_into([self.dir / "old", self.dir], 42, "s1", "hi", tmux=str(self.tmux),  # noqa: E731
-                                is_foreground=lambda pid: True, tty=lambda pid: "ttys009")[0]
-        self.assertEqual(run(), RETRY)
+        self.transcript(TURN_END, TURN_USER)  # its own copy: working
+        self.assertEqual(self.run_type()[0], RETRY)
         self.transcript(TURN_USER, TURN_END)
-        self.assertEqual(run(), OK)
+        self.assertEqual(self.run_type()[0], OK)
+        # two candidates in its own config dir: can't tell which is live, so no override
+        other = self.dir / "projects" / "-other"
+        other.mkdir(parents=True)
+        (other / "s1.jsonl").write_text(json.dumps(TURN_END, separators=(",", ":")) + "\n")
+        self.assertEqual(self.run_type()[0], RETRY)
 
     def test_status_read_again_after_the_transcript(self):
         from wd.termtype import RETRY, type_into
         self.status(status="busy")
         self.transcript(TURN_USER, TURN_END)
 
-        def turn_done(dirs, sid):  # a prompt appears while the transcript is being read
+        def turn_done(pid, sid):  # a prompt appears while the transcript is being read
             self.status(status="waiting")
             return True
         code, _ = type_into([self.dir], 42, "s1", "hi", tmux=str(self.tmux), is_foreground=lambda pid: True,

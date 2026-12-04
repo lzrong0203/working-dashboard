@@ -81,28 +81,27 @@ def _same_process(pid: int, entry: dict) -> bool:
     return started is not None and matches_entry(started[0], started[1], entry)
 
 
-def _transcript(config_dirs: list[Path], session_id: str) -> Path | None:
-    """The live copy of the session's transcript: profiles can hold old copies of
-    the same session; the running process keeps appending to its own."""
-    dirs = [str(d) for d in config_dirs] + glob.glob(os.path.expanduser("~/.claude*"))
-    hits = {os.path.realpath(h) for d in dirs
-            for h in glob.glob(os.path.join(os.path.expanduser(d), "projects", "*", f"{session_id}.jsonl"))}
-    best = None
-    for h in hits:
-        try:
-            m = os.stat(h).st_mtime
-        except OSError:
-            continue
-        if best is None or m > best[0]:
-            best = (m, h)
-    return Path(best[1]) if best else None
+def _owner(pid: int) -> Path | None:
+    """The config dir the session's process runs with (None if it can't be told)."""
+    from wd.collect.claude import owner_dir, read_env
+
+    env = read_env(pid)
+    return owner_dir(env) if env is not None else None
 
 
-def turn_over(config_dirs: list[Path], session_id: str) -> bool:
+def _transcript(owner: Path, session_id: str) -> Path | None:
+    """The session's transcript in its own config dir; None when there is more
+    than one candidate (an old copy could speak for the live session)."""
+    hits = {os.path.realpath(h) for h in glob.glob(os.path.join(str(owner), "projects", "*", f"{session_id}.jsonl"))}
+    return Path(hits.pop()) if len(hits) == 1 else None
+
+
+def turn_over(pid: int, session_id: str) -> bool:
     """The session's last turn has ended (only background work is left)."""
     from wd.collect.claude import turn_ended
 
-    path = _transcript(config_dirs, session_id)
+    owner = _owner(pid)
+    path = _transcript(owner, session_id) if owner is not None else None
     return path is not None and turn_ended(path)
 
 
@@ -151,7 +150,7 @@ def _ready(config_dirs, pid, session_id, is_foreground, turn_done=turn_over) -> 
     if st is None:
         return REFUSED, "這個 session 已經結束或換了，沒有送出。", None
     status = str(st.get("status") or "")
-    if status == "busy" and turn_done(config_dirs, session_id):
+    if status == "busy" and turn_done(pid, session_id):
         # the turn is over, only background agents run; the status is read again
         # after the transcript, so a prompt that appeared meanwhile still counts
         st = find_status(config_dirs, pid, session_id)

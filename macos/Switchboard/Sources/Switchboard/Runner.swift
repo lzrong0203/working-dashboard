@@ -404,7 +404,7 @@ enum Runner {
 
     private static func turnOver(configDir: String, sessionId: String) async -> Bool {
         await Task.detached {
-            Transcript.liveFile(configDir: configDir, sessionId: sessionId).map(Transcript.turnEnded) ?? false
+            Transcript.onlyFile(configDir: configDir, sessionId: sessionId).map(Transcript.turnEnded) ?? false
         }.value
     }
 

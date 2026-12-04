@@ -42,18 +42,16 @@ enum Transcript {
         }.value
     }
 
-    /// The copy of a session's transcript the live process writes to: the newest
-    /// match (projects/ can hold old copies of the same session).
-    static func liveFile(configDir: String, sessionId: String) -> URL? {
+    /// The session's transcript in its account's projects/, only when there is
+    /// exactly one candidate (an old copy must never speak for the live session).
+    static func onlyFile(configDir: String, sessionId: String) -> URL? {
         let projects = URL(fileURLWithPath: (configDir as NSString).expandingTildeInPath).appendingPathComponent("projects")
             .resolvingSymlinksInPath()
         guard let dirs = try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil) else { return nil }
-        let hits = dirs.map { $0.appendingPathComponent("\(sessionId).jsonl") }
-            .compactMap { f -> (Date, URL)? in
-                guard let m = (try? FileManager.default.attributesOfItem(atPath: f.path))?[.modificationDate] as? Date else { return nil }
-                return (m, f)
-            }
-        return hits.max { $0.0 < $1.0 }?.1
+        let hits = Set(dirs.map { $0.appendingPathComponent("\(sessionId).jsonl") }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+            .map { $0.resolvingSymlinksInPath().path })
+        return hits.count == 1 ? hits.first.map { URL(fileURLWithPath: $0) } : nil
     }
 
     /// True when the session's last turn is over and only background agents are
@@ -67,7 +65,8 @@ enum Transcript {
         let size = (try? h.seekToEnd()) ?? 0
         let start = size > window ? size - window : 0
         try? h.seek(toOffset: start)
-        guard let data = try? h.readToEnd() else { return false }
+        // exactly the measured window, even if the file grows meanwhile (as wd reads it)
+        guard let data = try? h.read(upToCount: Int(size - start)) ?? Data() else { return false }
         var lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
         guard let last = lines.popLast() else { return false }
         if last.contains(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D }) { return false }  // being appended
@@ -78,19 +77,24 @@ enum Transcript {
         return false
     }
 
-    /// true: an end-of-turn record with background agents still running;
-    /// false: a main-thread message (a turn is under way); nil: says nothing
-    /// (bookkeeping, sidechain, an end record without background agents --
+    /// true: an end-of-turn record with background agents or a workflow still
+    /// running; false: a main-thread message (a turn is under way), or a
+    /// candidate line that can't be parsed (play safe); nil: says nothing
+    /// (bookkeeping, sidechain, an end record with nothing in the background --
     /// Claude Code also writes those late, after the next turn started).
     static func turnMarker(_ line: Data) -> Bool? {
         func has(_ s: String) -> Bool { line.range(of: Data(s.utf8)) != nil }
         guard has("\"turn_duration\"") || has("\"user\"") || has("\"assistant\"") else { return nil }
-        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
-        if let side = obj["isSidechain"] as? Bool, side { return nil }
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return false }
+        if let side = obj["isSidechain"] as? NSNumber, side.boolValue { return nil }
         let type = obj["type"] as? String
         if type == "system", obj["subtype"] as? String == "turn_duration" {
-            if let n = obj["pendingBackgroundAgentCount"] as? Int, !(obj["pendingBackgroundAgentCount"] is Bool), n > 0 { return true }
-            return nil
+            // a JSON count, not true/false (Foundation bridges 1 and true alike: check the CF type)
+            func count(_ k: String) -> Int {
+                guard let n = obj[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return 0 }
+                return n.intValue
+            }
+            return count("pendingBackgroundAgentCount") > 0 || count("pendingWorkflowCount") > 0 ? true : nil
         }
         return type == "user" || type == "assistant" ? false : nil
     }
