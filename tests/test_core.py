@@ -302,48 +302,71 @@ def _line(r) -> bytes:
 
 
 class TurnTest(unittest.TestCase):
-    """Whether a session's last turn has ended, from its transcript."""
+    """Whether a session's last turn is over (only background agents left), from its transcript."""
+
+    def write(self, f, *rs, tail=b""):
+        f.write_bytes(b"".join(_line(r) + b"\n" for r in rs) + tail)
 
     def test_markers(self):
         from wd.collect.claude import turn_marker
-        self.assertEqual(turn_marker(_line(TURN_END)), (True, 2))
-        self.assertEqual(turn_marker(_line(TURN_USER)), (False, 0))
-        self.assertEqual(turn_marker(_line(TURN_ASSISTANT)), (False, 0))
+        self.assertIs(turn_marker(_line(TURN_END)), True)
+        self.assertIs(turn_marker(_line(TURN_USER)), False)
+        self.assertIs(turn_marker(_line(TURN_ASSISTANT)), False)
         self.assertIsNone(turn_marker(_line(SIDE_USER)))
         self.assertIsNone(turn_marker(_line(DATA_FLOW)))
         self.assertIsNone(turn_marker(_line({"type": "queue-operation", "operation": "enqueue"})))
-        # another layout (spaced, type last) is parsed instead of guessed
+        # an end record without background agents says nothing (Claude Code also writes them late)
+        self.assertIsNone(turn_marker(_line({**TURN_END, "pendingBackgroundAgentCount": 0})))
+        self.assertIsNone(turn_marker(_line({k: v for k, v in TURN_END.items() if k != "pendingBackgroundAgentCount"})))
+        # the real top-level fields decide, not text that looks like them
+        tool = {"parentUuid": "c", "isSidechain": False, "type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "X", "input": {"type": "system", "subtype": "turn_duration", "pendingBackgroundAgentCount": 1}}]}}
+        self.assertIs(turn_marker(_line(tool)), False)
+        self.assertIsNone(turn_marker(json.dumps({**TURN_END, "isSidechain": True}).encode()))  # spaced, sidechain
         spaced = json.dumps({"message": {"role": "user", "content": "x" * 700}, "isSidechain": False, "type": "user"}).encode()
-        self.assertEqual(turn_marker(spaced), (False, 0))
-        spaced_end = json.dumps({"pad": "x" * 700, "type": "system", "subtype": "turn_duration"}).encode()
-        self.assertEqual(turn_marker(spaced_end), (True, 0))
+        self.assertIs(turn_marker(spaced), False)
 
     def test_turn_ended_reads_the_end(self):
         from wd.collect.claude import turn_ended
         f = Path(tempfile.mkdtemp()) / "t.jsonl"
-        write = lambda *rs: f.write_bytes(b"".join(_line(r) + b"\n" for r in rs))  # noqa: E731
-        write(TURN_USER, TURN_ASSISTANT, TURN_END, DATA_FLOW, SIDE_USER)
+        self.write(f, TURN_USER, TURN_ASSISTANT, TURN_END, DATA_FLOW, SIDE_USER)
         self.assertTrue(turn_ended(f))
-        write(TURN_END, TURN_USER, TURN_ASSISTANT)
+        self.write(f, TURN_END, TURN_USER, TURN_ASSISTANT)
         self.assertFalse(turn_ended(f))
-        write(DATA_FLOW)
-        self.assertFalse(turn_ended(f))  # nothing to go by: not ended
+        # turn A's end written late, after turn B started: B is still running
+        late = {k: v for k, v in TURN_END.items() if k != "pendingBackgroundAgentCount"}
+        self.write(f, TURN_END, TURN_USER, late)
+        self.assertFalse(turn_ended(f))
+        self.write(f, TURN_USER, TURN_END, tail=b'{"parentUuid":')  # a record being written
+        self.assertFalse(turn_ended(f))
+        self.write(f, DATA_FLOW)
+        self.assertFalse(turn_ended(f))  # nothing to go by: not over
         self.assertFalse(turn_ended(f.with_name("missing.jsonl")))
+        # the window's first line is dropped as partial, the rest is read
+        self.write(f, TURN_USER, TURN_END, DATA_FLOW)
+        self.assertTrue(turn_ended(f, max_bytes=len(_line(TURN_END)) + len(_line(DATA_FLOW)) + 5))
 
     def test_collector_reports_background(self):
-        from wd.collect.claude import TranscriptTail, _detail
+        from wd.collect.claude import MAX_CATCHUP_BYTES, TranscriptTail, _detail
         f = Path(tempfile.mkdtemp()) / "t.jsonl"
-        f.write_bytes(b"".join(_line(r) + b"\n" for r in (TURN_USER, TURN_ASSISTANT, TURN_END)))
+        self.write(f, TURN_USER, TURN_ASSISTANT, TURN_END)
         tail = TranscriptTail(f)
-        st = tail.update()
-        self.assertEqual((st.turn_ended, st.turn_agents), (True, 2))
-        self.assertEqual(_detail({"status": "busy"}, st), "background")
-        self.assertEqual(_detail({"status": "idle"}, st), "")
-        self.assertEqual(_detail({"status": "waiting", "waitingFor": "permission"}, st), "permission")
+        self.assertTrue(tail.update().turn_ended)
+        self.assertEqual(_detail({"status": "busy"}, tail.state), "background")
+        self.assertEqual(_detail({"status": "idle"}, tail.state), "")
+        self.assertEqual(_detail({"status": "waiting", "waitingFor": "permission"}, tail.state), "permission")
         with open(f, "ab") as h:  # read incrementally: a new turn starts
             h.write(_line(TURN_USER) + b"\n")
         self.assertFalse(tail.update().turn_ended)
         self.assertEqual(_detail({"status": "busy"}, tail.state), "")
+        with open(f, "ab") as h:
+            h.write(_line(TURN_END) + b"\n")
+        self.assertTrue(tail.update().turn_ended)
+        # a new turn, then so much bookkeeping that the tail skips ahead past it
+        filler = _line({**DATA_FLOW, "pad": "x" * 4000}) + b"\n"
+        with open(f, "ab") as h:
+            h.write(_line(TURN_USER) + b"\n" + filler * (MAX_CATCHUP_BYTES // len(filler) + 10))
+        self.assertFalse(tail.update().turn_ended)
 
 
 class TermTypeTest(unittest.TestCase):
@@ -416,6 +439,34 @@ class TermTypeTest(unittest.TestCase):
         d = self.dir / "projects" / "-proj"
         d.mkdir(parents=True, exist_ok=True)
         (d / "s1.jsonl").write_text("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records))
+
+    def test_newest_transcript_copy_decides(self):
+        # another profile holds an old copy of the session that ended with background agents
+        from wd.termtype import RETRY, OK
+        old = self.dir / "old" / "projects" / "-proj"
+        old.mkdir(parents=True)
+        (old / "s1.jsonl").write_text(json.dumps(TURN_END, separators=(",", ":")) + "\n")
+        os.utime(old / "s1.jsonl", (1, 1))
+        self.status(status="busy")
+        self.transcript(TURN_END, TURN_USER)  # the live copy: working
+        from wd.termtype import type_into
+        run = lambda: type_into([self.dir / "old", self.dir], 42, "s1", "hi", tmux=str(self.tmux),  # noqa: E731
+                                is_foreground=lambda pid: True, tty=lambda pid: "ttys009")[0]
+        self.assertEqual(run(), RETRY)
+        self.transcript(TURN_USER, TURN_END)
+        self.assertEqual(run(), OK)
+
+    def test_status_read_again_after_the_transcript(self):
+        from wd.termtype import RETRY, type_into
+        self.status(status="busy")
+        self.transcript(TURN_USER, TURN_END)
+
+        def turn_done(dirs, sid):  # a prompt appears while the transcript is being read
+            self.status(status="waiting")
+            return True
+        code, _ = type_into([self.dir], 42, "s1", "hi", tmux=str(self.tmux), is_foreground=lambda pid: True,
+                            tty=lambda pid: "ttys009", turn_done=turn_done)
+        self.assertEqual(code, RETRY)
 
     def test_busy_with_its_turn_over_takes_input(self):
         # Claude Code keeps "busy" while background agents run, though its prompt takes input

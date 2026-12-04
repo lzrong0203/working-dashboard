@@ -55,38 +55,46 @@ def activity_of(name: str) -> str:
     return ACTIVITY.get(name, "tool" if name else "")
 
 
-_TURN_HEAD = 600  # the record type and subtype come first in Claude Code's lines
+TURN_WINDOW = 8 * 1024 * 1024  # how far back a sender looks for the last turn record
 
 
-def turn_marker(line: bytes) -> tuple[bool, int] | None:
-    """What one transcript line says about the main thread's turn:
-    (True, background agents) for Claude Code's end-of-turn record,
-    (False, 0) for a main-thread message (a turn is under way), None otherwise."""
+def turn_marker(line: bytes) -> bool | None:
+    """What one complete transcript line says about the main thread:
+    True  -- Claude Code's end-of-turn record with background agents still
+             running (the status stays busy, but the prompt takes input);
+    False -- a main-thread message: a turn is under way (or just ended with
+             nothing in the background, when the status says idle anyway);
+    None  -- says nothing (bookkeeping, sidechain, an end record without
+             background agents -- Claude Code also writes those late, after
+             the next turn has started)."""
     if b'"turn_duration"' not in line and b'"user"' not in line and b'"assistant"' not in line:
-        return None
-    head = line[:_TURN_HEAD]
-    if b'"isSidechain":true' in head:
-        return None
-    if b'"type":"system"' in head and b'"subtype":"turn_duration"' in head:
-        m = re.search(rb'"pendingBackgroundAgentCount":(\d+)', head)
-        return True, int(m.group(1)) if m else 0
-    if b'"type":"user"' in head or b'"type":"assistant"' in head:
-        return False, 0
-    try:  # an unfamiliar layout: parse it rather than guess
+        return None  # cheap prefilter; the decision below reads the real top-level fields
+    try:
         d = json.loads(line)
     except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return None
     if not isinstance(d, dict) or d.get("isSidechain"):
         return None
-    if d.get("type") == "system" and d.get("subtype") == "turn_duration":
+    t = d.get("type")
+    if t == "system" and d.get("subtype") == "turn_duration":
         n = d.get("pendingBackgroundAgentCount")
-        return True, n if isinstance(n, int) and n > 0 else 0
-    return (False, 0) if d.get("type") in ("user", "assistant") else None
+        return True if isinstance(n, int) and not isinstance(n, bool) and n > 0 else None
+    return False if t in ("user", "assistant") else None
 
 
-def turn_ended(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bool:
-    """True when the transcript's last main-thread record ends a turn: the session
-    is at its prompt even if its status still says busy. Reads the file's end."""
+def last_turn_marker(lines) -> bool | None:
+    """The newest decisive marker among complete lines (oldest first)."""
+    for line in reversed(lines):
+        mark = turn_marker(line)
+        if mark is not None:
+            return mark
+    return None
+
+
+def turn_ended(path: Path, max_bytes: int = TURN_WINDOW) -> bool:
+    """True when the session's last turn is over and only background agents are
+    left, judged from the end of its transcript. A record still being written
+    counts as "not over" (read again on the next try)."""
     try:
         with open(path, "rb") as f:
             size = f.seek(0, os.SEEK_END)
@@ -96,13 +104,10 @@ def turn_ended(path: Path, max_bytes: int = 8 * 1024 * 1024) -> bool:
     except OSError:
         return False
     lines = data.split(b"\n")
-    if start > 0:
-        lines = lines[1:]  # partial first line
-    for line in reversed(lines):
-        mark = turn_marker(line)
-        if mark is not None:
-            return mark[0]
-    return False
+    if lines[-1].strip():
+        return False  # a record is being appended right now
+    lines = lines[1:-1] if start > 0 else lines[:-1]  # drop the window's partial first line
+    return last_turn_marker(lines) is True
 
 
 def _first_ts(f) -> int:
@@ -333,8 +338,7 @@ class TailState:
     activity_at: int = 0
     first_ts: int = 0  # first timestamp in the transcript
     last_ts: int = 0  # latest timestamp seen while reading
-    turn_ended: bool = False  # the last main-thread record ends a turn (see turn_marker)
-    turn_agents: int = 0  # background agents still running when it ended
+    turn_ended: bool = False  # the last turn is over, background agents still running (see turn_marker)
 
 
 class TranscriptTail:
@@ -370,6 +374,7 @@ class TranscriptTail:
             # we jumped into the middle of a line; drop the partial first line
             nl = chunk.find(b"\n")
             chunk = chunk[nl + 1 :] if nl >= 0 else b""
+            st.turn_ended = False  # what we skipped may have started a turn
         # keep an unterminated last line for the next poll
         end = chunk.rfind(b"\n")
         if end < 0:
@@ -377,7 +382,11 @@ class TranscriptTail:
         consumed = chunk[: end + 1]
         leftover = len(chunk) - (end + 1)  # bytes of the unterminated last line
         st.offset = size - leftover  # chunk always ends at `size`
-        for line in consumed.splitlines():
+        lines = consumed.split(b"\n")[:-1]
+        mark = last_turn_marker(lines)
+        if mark is not None:
+            st.turn_ended = mark
+        for line in lines:
             try:
                 self._absorb(line)
             except Exception:  # one malformed record must never stop collection
@@ -385,9 +394,6 @@ class TranscriptTail:
         return st
 
     def _absorb(self, line: bytes) -> None:
-        mark = turn_marker(line)
-        if mark is not None:
-            self.state.turn_ended, self.state.turn_agents = mark
         # cheap prefilter: only parse the few record types we care about
         reply = b'"assistant"' in line and (b'"text"' in line or b'"tool_use"' in line)
         if not (reply or b'"ai-title"' in line or b'"last-prompt"' in line or b"away_summary" in line or b'"gitBranch"' in line):

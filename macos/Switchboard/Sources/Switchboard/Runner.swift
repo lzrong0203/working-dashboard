@@ -375,14 +375,22 @@ enum Runner {
     private static func terminalNotReady(sessionId: String, pid: Int, profile: ProfileInfo) async -> TerminalSendError? {
         let file = URL(fileURLWithPath: (profile.configDir as NSString).expandingTildeInPath)
             .appendingPathComponent("sessions").appendingPathComponent("\(pid).json")
-        guard let data = try? Data(contentsOf: file),
-              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              info["sessionId"] as? String == sessionId else { return TerminalSendError("這個 session 已經結束或換了，沒有送出。") }
-        switch info["status"] as? String ?? "" {
+        func status() -> String? {
+            guard let data = try? Data(contentsOf: file),
+                  let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  info["sessionId"] as? String == sessionId else { return nil }
+            return info["status"] as? String ?? ""
+        }
+        guard var current = status() else { return TerminalSendError("這個 session 已經結束或換了，沒有送出。") }
+        if current == "busy", await turnOver(configDir: profile.configDir, sessionId: sessionId) {
+            // the turn is over, only background agents run (Claude Code still says busy);
+            // read the status again so a prompt that appeared meanwhile still counts
+            guard let again = status() else { return TerminalSendError("這個 session 已經結束或換了，沒有送出。") }
+            current = again == "busy" ? "idle" : again
+        }
+        switch current {
         case "idle", "shell": break  // at its prompt ("shell": a background command is still running)
         case "waiting": return TerminalSendError("它正在等你回覆權限或問題。", retryLater: true)
-        case "busy" where await turnOver(configDir: profile.configDir, sessionId: sessionId):
-            break  // its turn has ended: Claude Code says busy while background agents run, but takes input
         case "busy": return TerminalSendError("它正在工作。", retryLater: true)
         case let other: return TerminalSendError("它現在不在等輸入（\(other)），這則沒有送出。")
         }
@@ -396,7 +404,7 @@ enum Runner {
 
     private static func turnOver(configDir: String, sessionId: String) async -> Bool {
         await Task.detached {
-            Transcript.file(configDir: configDir, sessionId: sessionId).map(Transcript.turnEnded) ?? false
+            Transcript.liveFile(configDir: configDir, sessionId: sessionId).map(Transcript.turnEnded) ?? false
         }.value
     }
 

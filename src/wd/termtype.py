@@ -82,12 +82,20 @@ def _same_process(pid: int, entry: dict) -> bool:
 
 
 def _transcript(config_dirs: list[Path], session_id: str) -> Path | None:
+    """The live copy of the session's transcript: profiles can hold old copies of
+    the same session; the running process keeps appending to its own."""
     dirs = [str(d) for d in config_dirs] + glob.glob(os.path.expanduser("~/.claude*"))
-    for d in dirs:
-        hits = glob.glob(os.path.join(os.path.expanduser(d), "projects", "*", f"{session_id}.jsonl"))
-        if hits:
-            return Path(hits[0])
-    return None
+    hits = {os.path.realpath(h) for d in dirs
+            for h in glob.glob(os.path.join(os.path.expanduser(d), "projects", "*", f"{session_id}.jsonl"))}
+    best = None
+    for h in hits:
+        try:
+            m = os.stat(h).st_mtime
+        except OSError:
+            continue
+        if best is None or m > best[0]:
+            best = (m, h)
+    return Path(best[1]) if best else None
 
 
 def turn_over(config_dirs: list[Path], session_id: str) -> bool:
@@ -143,10 +151,17 @@ def _ready(config_dirs, pid, session_id, is_foreground, turn_done=turn_over) -> 
     if st is None:
         return REFUSED, "這個 session 已經結束或換了，沒有送出。", None
     status = str(st.get("status") or "")
+    if status == "busy" and turn_done(config_dirs, session_id):
+        # the turn is over, only background agents run; the status is read again
+        # after the transcript, so a prompt that appeared meanwhile still counts
+        st = find_status(config_dirs, pid, session_id)
+        if st is None:
+            return REFUSED, "這個 session 已經結束或換了，沒有送出。", None
+        status = str(st.get("status") or "")
+        if status == "busy":
+            status = "idle"
     if status == "waiting":
         return RETRY, "它正在等你回覆權限或問題。", None
-    if status == "busy" and turn_done(config_dirs, session_id):
-        status = "idle"  # the turn ended; only background agents are still running
     if status == "busy":
         return RETRY, "它正在工作。", None
     if status not in ("idle", "shell"):  # "shell": at its prompt, a background command still running
