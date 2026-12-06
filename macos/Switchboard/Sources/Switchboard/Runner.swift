@@ -358,16 +358,19 @@ enum Runner {
     }
 
     /// The text as it will be typed: only characters that would steer the
-    /// terminal are removed (C0/C1 controls other than tab and newline, DEL);
-    /// several lines or a tab go in as one bracketed paste, so a line break
-    /// doesn't send early and a tab isn't taken as a key. Empty if nothing is left.
+    /// terminal are removed (C0/C1 controls other than tab and newline, DEL),
+    /// and it always goes in as one bracketed paste: a line break doesn't send
+    /// early, a tab isn't taken as a key, and the Return that follows is a key of
+    /// its own. Typed raw, a long line arrives in one burst with its Return, Claude
+    /// Code takes the burst for a paste and the Return becomes part of it: the
+    /// text stays in the input box, unsent. Empty if nothing is left.
     static func terminalPayload(_ text: String) -> String {
         let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let kept = String(String.UnicodeScalarView(normalized.unicodeScalars.filter { u in
             u == "\n" || u == "\t" || !(u.value < 0x20 || (0x7F...0x9F).contains(u.value))
         }))
         guard !kept.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "" }
-        return kept.contains("\n") || kept.contains("\t") ? "\u{1B}[200~\(kept)\u{1B}[201~" : kept
+        return "\u{1B}[200~\(kept)\u{1B}[201~"
     }
 
     /// Why a terminal session can't take typed input right now (nil when it can):
