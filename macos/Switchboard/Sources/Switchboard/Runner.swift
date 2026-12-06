@@ -281,8 +281,11 @@ enum Runner {
     /// in the foreground of its tab: at a permission or question prompt that
     /// Return would pick an option, and with the session suspended it would go
     /// to the shell. The checks run right before typing, after Terminal access
-    /// (whose first-use macOS dialog can take a while) is settled.
-    static func sendToTerminal(sessionId: String, pid: Int, profile: ProfileInfo, text: String) async -> Result<Void, Error> {
+    /// (whose first-use macOS dialog can take a while) is settled. `proceed`, if
+    /// given, is asked last, right before typing: false stops it there (the
+    /// caller was cancelled meanwhile).
+    static func sendToTerminal(sessionId: String, pid: Int, profile: ProfileInfo, text: String,
+                               proceed: (@MainActor () -> Bool)? = nil) async -> Result<Void, Error> {
         let payload = terminalPayload(text)
         guard !payload.isEmpty else { return .failure(SBError("沒有要送的內容。")) }
         let env = baseEnv(path: toolchain.path)
@@ -294,6 +297,7 @@ enum Runner {
         if !(find.ok && find.out.contains("ok")) { return .failure(terminalError(find, tty: tty)) }
         // 2. the session itself, now: same process, idle, and owning the terminal's foreground
         if let why = await terminalNotReady(sessionId: sessionId, pid: pid, profile: profile) { return .failure(why) }
+        if let proceed, !(await proceed()) { return .failure(CancellationError()) }
         // 3. type it
         let r = await run("/usr/bin/osascript", ["-e", terminalScript(send: true), "/dev/\(tty)", payload], env: env, timeout: 10)
         guard r.ok && r.out.contains("ok") else { return .failure(terminalError(r, tty: tty)) }
