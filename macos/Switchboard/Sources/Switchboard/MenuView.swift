@@ -45,7 +45,7 @@ struct MenuView: View {
             .padding(12)
         } else if store.state == nil {
             ProgressView("讀取中…").padding(24)
-        } else if store.externalSessions.isEmpty && store.chats.isEmpty && store.remote.isEmpty {
+        } else if store.externalSessions.isEmpty && store.chats.isEmpty && store.remoteShown.isEmpty {
             VStack(spacing: 6) {
                 Image(systemName: "moon.zzz").sbFont(.title1).foregroundStyle(.tertiary)
                 Text("這台電腦現在沒有 Claude Code session").sbFont(.callout).foregroundStyle(.secondary)
@@ -123,7 +123,7 @@ struct MenuView: View {
 
     private var summary: String {
         guard store.state != nil else { return "讀取中…" }
-        let total = store.externalSessions.count + store.chats.count + store.remote.count
+        let total = store.externalSessions.count + store.chats.count + store.remoteShown.count
         return store.waitingCount > 0 ? "\(store.waitingCount) 個在等你 · 共 \(total) 個" : "沒有在等你的 · 共 \(total) 個"
     }
 

@@ -55,16 +55,29 @@ final class Store: ObservableObject {
         }
     }
 
-    /// Live sessions not already shown as an in-app chat.
-    var externalSessions: [Session] {
+    /// Live sessions not already shown as an in-app chat, and not scratch ones.
+    var externalSessions: [Session] { liveExternal.filter { !Self.isTemp($0.cwd) } }
+    private var liveExternal: [Session] {
         // only chats with a live process own their conversation; an ended chat
         // must not hide the same conversation running elsewhere
         let owned = Set(chats.filter(\.isAlive).compactMap(\.conversation))
         return (state?.sessions ?? []).filter { !owned.contains($0.conversation) }
     }
+    /// Scratch sessions: started in a temp folder (test runs, throwaway agents
+    /// another session spawns). Listed apart, folded, never in 需要你, never notified.
+    var scratchSessions: [Session] {
+        liveExternal.filter { Self.isTemp($0.cwd) }.sorted { $0.statusSince > $1.statusSince }
+    }
+    var scratchRemote: [Session] { remote.filter { Self.isTemp($0.cwd) }.sorted { $0.statusSince > $1.statusSince } }
+    /// other machines' sessions, minus scratch ones
+    var remoteShown: [Session] { remote.filter { !Self.isTemp($0.cwd) } }
     var waiting: [Session] { externalSessions.filter(\.isWaiting).sorted { $0.statusSince < $1.statusSince } }
     var chatsNeedingYou: [ChatSession] { chats.filter { $0.phase == .needsPermission } }
-    var remoteWaiting: [Session] { remote.filter { $0.isWaiting && !$0.isStale } }
+    var remoteWaiting: [Session] { remoteShown.filter { $0.isWaiting && !$0.isStale } }
+    /// the scratch section is open (folded by default)
+    @Published var showScratch: Bool = UserDefaults.standard.bool(forKey: "showScratch") {
+        didSet { UserDefaults.standard.set(showScratch, forKey: "showScratch") }
+    }
     /// realms to show: local profiles' realms first, then any realm seen only on a hub
     var allRealms: [String] {
         var r = state?.realms ?? []
@@ -255,7 +268,7 @@ final class Store: ObservableObject {
         let first = state == nil
         if first || error != nil { Log.write("state ok: \(st.sessions.count) sessions") }
         defer { if first { Task { await refreshRemote() } } }
-        notifyTransitions(st.sessions)
+        notifyTransitions(st.sessions.filter { !Self.isTemp($0.cwd) })
         trackBackground(st.sessions)
         state = st
         TerminalOutbox.shared.flush(st.sessions + remote)
@@ -327,7 +340,7 @@ final class Store: ObservableObject {
 
     private static func isSelfTest(_ name: String) -> Bool { name.hasPrefix("switchboard-selftest") }
 
-    private static func isTemp(_ path: String) -> Bool {
+    static func isTemp(_ path: String) -> Bool {
         let tmp = (NSTemporaryDirectory() as NSString).resolvingSymlinksInPath
         return ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", tmp].contains { path.hasPrefix($0) }
     }
@@ -403,7 +416,7 @@ final class Store: ObservableObject {
         if !chats.isEmpty || !local.isEmpty {
             groups.append(HostGroup(realm: realm, host: state?.host ?? "這台", local: true, chats: chats, sessions: local))
         }
-        let others = remote.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }
+        let others = remoteShown.filter { $0.realm == realm && !($0.isWaiting && !$0.isStale) }
         for host in Set(others.map(\.host)).sorted() {
             groups.append(HostGroup(realm: realm, host: host, local: false, chats: [], sessions: others.filter { $0.host == host }))
         }
@@ -421,6 +434,7 @@ final class Store: ObservableObject {
             }
         }
         if !isCollapsed("parked") { tags += parked.map { "parked:\($0.id)" } }
+        if showScratch { tags += scratchSessions.map { "conv:\($0.conversation)" } + scratchRemote.map { "remote:\($0.remoteId)" } }
         return tags
     }
 

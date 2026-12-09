@@ -130,6 +130,15 @@ struct Sidebar: View {
                     }
                 }
             }
+            if !store.scratchSessions.isEmpty || !store.scratchRemote.isEmpty {
+                Section(isExpanded: $store.showScratch) {
+                    ForEach(store.scratchSessions) { s in SessionRowView(session: s, showRealm: true).tag("conv:\(s.conversation)") }
+                    ForEach(store.scratchRemote) { s in RemoteRow(session: s, showRealm: true).tag("remote:\(s.remoteId)") }
+                } header: {
+                    Text("臨時 session（\(store.scratchSessions.count + store.scratchRemote.count)）")
+                        .help("在暫存資料夾裡開的 session（測試、其他 session 叫出來的一次性 agent）：收在這裡，不進「需要你」，也不發通知")
+                }
+            }
         }
         .listStyle(.sidebar)
     }
