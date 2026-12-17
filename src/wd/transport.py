@@ -30,7 +30,6 @@ _BASE = [
     "ServerAliveCountMax=2",
 ]
 SSH_OPTS = [x for o in [*_BASE, "ClearAllForwardings=yes"] for x in ("-o", o)]
-SSH_MUX_OPTS = [x for o in _BASE for x in ("-o", o)]  # for `-O forward -L ...`
 
 
 class HubUnreachable(RuntimeError):
@@ -94,13 +93,46 @@ def _quiet(cmd: list[str], timeout: float) -> int:
         return 124
 
 
+def _control_path(target: str) -> str | None:
+    """The socket of wd's own master for ``target``, as ssh expands it now
+    (not cached: an edited ssh config or a network-dependent Match can move it)."""
+    try:
+        p = subprocess.run(["ssh", "-G", "-o", "ControlPath=~/.ssh/wd-%C", target],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired:
+        return None
+    if p.returncode != 0:
+        return None
+    for line in p.stdout.splitlines():
+        key, _, value = line.strip().partition(" ")
+        if key.lower() == "controlpath":
+            value = value.strip()
+            return value if value and value != "none" else None
+    return None
+
+
+def _mux(target: str, op: str, fwd: list[str], timeout: float, path: str | None = None) -> int:
+    """``ssh -O <op> <fwd>`` to wd's master for ``target``, with no ssh config
+    read: only ``fwd`` goes along. Read with the user's config, the request
+    also carried every LocalForward of that Host, and the master then held
+    the user's ports (their own ``ssh <host>`` couldn't forward any more);
+    ClearAllForwardings would drop ``fwd`` too. ``-S`` takes the path as is
+    (``-o ControlPath=`` is parsed again and breaks on spaces); a master that
+    dies mid-handshake must not turn this into a direct connection to the
+    bare alias, hence ProxyCommand=false and BatchMode."""
+    path = path or _control_path(target)
+    if path is None:
+        return 255
+    return _quiet(["ssh", "-F", "/dev/null", "-S", path, "-o", "ProxyCommand=false", "-o", "BatchMode=yes",
+                   "-O", op, *fwd, target], timeout)
+
+
 def open_view(cfg: cfgmod.Config) -> list[tuple[str, int, bool]]:
     """Forward each realm's hub to its local view_port over wd's own ssh master.
 
     The master is the same connection the agent pushes through (no forwards of
-    its own); forwards are added to it with ``ssh -O forward``. Errors about
-    forwards listed in the user's ssh config are expected and ignored -- we
-    only trust an actual HTTP check of the port.
+    its own); the view's forward is added to it with ``ssh -O forward``,
+    nothing else (see ``_mux``). Only an actual HTTP check of the port counts.
     """
     from wd.feed import feed
 
@@ -126,12 +158,15 @@ def open_view(cfg: cfgmod.Config) -> list[tuple[str, int, bool]]:
             out.append((name, port, False))  # served locally; nothing to forward
             continue
         fwd = ["-L", f"{port}:127.0.0.1:{port}"]
+        paths = {t: _control_path(t) for t in targets}  # resolved once per repair pass
         for target in targets:  # a dead forward may still hold the port: release it
-            _quiet(["ssh", *SSH_MUX_OPTS, "-O", "cancel", *fwd, target], 15)
+            if paths[target]:
+                _mux(target, "cancel", fwd, 15, paths[target])
         for target in targets:
             if _quiet(["ssh", *SSH_OPTS, "-O", "check", target], 15) != 0:
                 _quiet(["ssh", *SSH_OPTS, "-fN", target], 30)
-            _quiet(["ssh", *SSH_MUX_OPTS, "-O", "forward", *fwd, target], 30)
+            if paths[target]:
+                _mux(target, "forward", fwd, 30, paths[target])
             if _http_ok(port):
                 ok = True
                 _last_good[name] = target

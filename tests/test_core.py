@@ -781,6 +781,53 @@ class SpoolTest(unittest.TestCase):
         self.assertEqual(got, list(range(30)))
 
 
+class ViewForwardTest(unittest.TestCase):
+    """The view's forward goes to wd's master with no ssh config read, so the
+    LocalForward lines of the user's Host block don't ride along."""
+
+    def run_with(self, paths, op="forward"):
+        from wd import transport
+
+        calls, outs = [], list(paths)
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if "-G" in cmd:
+                p = outs.pop(0)
+                if p == "timeout":
+                    raise transport.subprocess.TimeoutExpired(cmd, 15)
+                body = "hostname 192.0.2.1\n" + (f"controlpath {p}\n" if p else "") + "localforward 8597 [localhost]:8597\n"
+                return mock.Mock(returncode=0, stdout=body)
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(transport.subprocess, "run", fake_run):
+            codes = [transport._mux("srv", op, ["-L", "8740:127.0.0.1:8740"], 5) for _ in paths]
+        return calls, codes
+
+    def test_resolves_wd_socket_and_reads_no_config(self):
+        calls, codes = self.run_with(["/home/u/.ssh/wd-abc"])
+        self.assertEqual(codes, [0])
+        self.assertEqual(calls[0], ["ssh", "-G", "-o", "ControlPath=~/.ssh/wd-%C", "srv"])
+        self.assertEqual(calls[1], ["ssh", "-F", "/dev/null", "-S", "/home/u/.ssh/wd-abc", "-o", "ProxyCommand=false",
+                                    "-o", "BatchMode=yes", "-O", "forward", "-L", "8740:127.0.0.1:8740", "srv"])
+
+    def test_cancel_and_spaced_path(self):
+        calls, _ = self.run_with(["/home/u v/.ssh/wd-abc"], op="cancel")
+        self.assertEqual(calls[1][3:5], ["-S", "/home/u v/.ssh/wd-abc"])
+        self.assertIn("cancel", calls[1])
+
+    def test_path_follows_config_changes(self):
+        calls, _ = self.run_with(["/a/wd-1", "/a/wd-2"])
+        used = [c[c.index("-S") + 1] for c in calls if "-S" in c]
+        self.assertEqual(used, ["/a/wd-1", "/a/wd-2"])
+
+    def test_no_socket_path_no_request(self):
+        for bad in ("", "none", "timeout"):
+            calls, codes = self.run_with([bad])
+            self.assertEqual(codes, [255], bad)
+            self.assertTrue(all("-O" not in c for c in calls), bad)
+
+
 class GuardTest(unittest.TestCase):
     def test_hostname_parsing(self):
         for v in ("localhost:8740", "127.0.0.1:8741", "[::1]:8740", "http://localhost:8740", "localhost"):
