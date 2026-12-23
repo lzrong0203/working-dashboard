@@ -160,7 +160,7 @@ Claude 工作時，標題列會出現「停止這一輪」（⌘.），按下去
 - 它的輸入框裡有字時也不打（否則你打到一半的字會一起送出），改成通知你「沒送出」；Claude Code 在空輸入框顯示的提示字「Send a message to try again」不算。
 - 同一段對話開在兩個分頁也不打，因為不知道該打進哪一個。
 - 電腦正要睡、或螢幕沒亮（Power Nap 短暫醒來的時候）都不送。
-- 接續了哪些 session，會發一則通知告訴你；紀錄檔裡是 `wake-resume:` 開頭的行。
+- 接續了哪些 session，會發一則通知告訴你；紀錄檔裡是 `wake-resume:` 開頭的行。連上線後第一次檢查完會寫一行 `checked N sessions, M cut off`，十分鐘後收尾再寫一行 `done, resumed …, not sent …, still cut off …`，所以沒有 session 斷掉的晚上也看得出它有檢查過。
 - 不想要的話，在齒輪選單關掉「電腦醒來後，自動接續斷在半路的 session」。
 - 只管這台 Mac 上、開在 Terminal 裡的 session。其他機器不會睡眠；在總機裡直接對話的和在背景執行的，目前不在範圍內。
 

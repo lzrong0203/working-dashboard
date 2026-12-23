@@ -136,17 +136,35 @@ final class WakeResume {
         outageSince = nil
         let until = Date().addingTimeInterval(Self.lateErrors)
         // 2. note what was cut off right away (a new outage soon after must not
-        //    lose it), then look a few times and resume
-        await scan(gen: gen, since: since, until: until, deliver: false)
+        //    lose it), then look a few times and resume. One log line after the
+        //    first look and one at the end, so a quiet night reads differently
+        //    from a check that never ran.
+        let first = await scan(gen: gen, since: since, until: until, deliver: false)
+        guard current(gen) else { return }  // asleep again mid-look: the count would be partial
+        if let first {
+            Log.write("wake-resume: checked \(first.checked) sessions, \(pending.count) cut off"
+                      + (first.twice > 0 ? ", \(first.twice) open in two places (left alone)" : ""))
+        } else {
+            Log.write("wake-resume: no session list yet, looking again shortly")
+        }
+        var resumed = 0, notSent = 0
         for delay in Self.looks {
             try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
             guard current(gen) else { return }
-            await scan(gen: gen, since: since, until: until, deliver: Self.displayAwake)
+            if let t = await scan(gen: gen, since: since, until: until, deliver: Self.displayAwake) {
+                resumed += t.resumed
+                notSent += t.failed
+            }
         }
+        guard current(gen) else { return }
+        Log.write("wake-resume: done, resumed \(resumed), not sent \(notSent), still cut off \(pending.count)")
     }
 
-    private func scan(gen: Int, since: Date, until: Date, deliver: Bool) async {
-        guard let store, let st = store.state else { return }
+    /// What one look found.
+    private struct Tally { var checked = 0, twice = 0, resumed = 0, failed = 0 }
+
+    private func scan(gen: Int, since: Date, until: Date, deliver: Bool) async -> Tally? {
+        guard let store, let st = store.state else { return nil }
         let now = Date()
         // pins carried over from earlier outages are dropped once old
         pending = pending.filter { $0.value.outage == since || now.timeIntervalSince($0.value.cut.at) < Self.pendingLimit }
@@ -156,7 +174,10 @@ final class WakeResume {
         let counts = Dictionary(Self.localRows(st).map { ($0.sessionId, 1) }, uniquingKeysWith: +)
         var resumed: [String] = []
         var failed: [String] = []
-        for s in Self.targets(st, store) where counts[s.sessionId] == 1 {
+        let targets = Self.targets(st, store)
+        var tally = Tally()
+        tally.twice = targets.filter { counts[$0.sessionId, default: 0] > 1 }.count
+        for s in targets where counts[s.sessionId] == 1 {
             guard current(gen) else { break }
             let sid = s.sessionId
             guard !handled.contains(sid), let p = st.profile(s.profile) else { continue }
@@ -166,6 +187,7 @@ final class WakeResume {
                 return (url, Transcript.end(url))
             }.value
             guard current(gen), let (url, end) = found else { continue }
+            tally.checked += 1
             switch end {
             case .unsure:
                 continue  // look again next time, pin kept
@@ -205,10 +227,13 @@ final class WakeResume {
                 pending[sid] = nil
                 failed.append("\(s.title)：\(why)")
             case .stale:
-                return  // an older run: its outcome says nothing about the current one
+                return nil  // an older run: its outcome says nothing about the current one
             }
         }
         notify(resumed: resumed, failed: failed)
+        tally.resumed = resumed.count
+        tally.failed = failed.count
+        return tally
     }
 
     private enum Outcome { case resumed, later, wentOn, failed(String), stale }
