@@ -72,6 +72,22 @@ The Claude account email shown on the board is read from each profile's local
 `.claude.json`. Like other content fields, it goes only to that realm's hub and
 is dropped in minimal mode.
 
+## Switchboard: resume after wake
+
+After the Mac wakes or the network comes back, Switchboard checks that the
+network works by sending HEAD requests to `https://api.anthropic.com/` (the host
+Claude Code itself talks to). The requests carry nothing but the request line
+and the usual TLS handshake; the answer is only checked for being an HTTP
+response. It then reads the end of local transcripts (as it already does to show
+them) and the visible text of the session's Terminal tab (to see that its input
+box is empty), and may type a fixed message into that session. The message is
+one of two fixed texts (sleep or network); nothing from the transcript or the
+screen is put into it. The log (`~/Library/Logs/Switchboard.log`) records the
+session id, which of the two it was, the message length, and, when a send
+fails, the error Switchboard got (for example Terminal's). A failure is also
+shown in a local notification with the session's title. Turn it off in the gear
+menu.
+
 ## Third parties
 
 - **Google Fonts**: the board page loads its fonts from Google Fonts. Delete the

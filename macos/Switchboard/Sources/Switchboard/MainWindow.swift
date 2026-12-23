@@ -328,10 +328,13 @@ struct Placeholder: View {
     @Published var notes: [String: Note] = [:]
     /// per session, bumped on every send (the transcript jumps to the bottom)
     @Published private(set) var sentCount: [String: Int] = [:]
+    /// per session, bumped on everything you submit (the app's own message steps back)
+    private var submissions: [String: Int] = [:]
 
     /// Sends now when the session is idle, otherwise queues it for this process.
     func submit(_ text: String, to s: Session) {
         let key = s.outboxKey
+        submissions[key, default: 0] += 1
         drafts[key] = nil
         notes[key] = nil
         sentCount[key, default: 0] += 1
@@ -343,6 +346,39 @@ struct Placeholder: View {
         } else {
             queued[key] = Queued(text: text, pid: s.pid, host: s.host, profile: s.profile)
         }
+    }
+
+    /// How many messages you've submitted to this session (from this app).
+    func revision(_ key: String) -> Int { submissions[key, default: 0] }
+
+    /// The app's own message (醒來接續): typed now or not at all, into this
+    /// machine's Terminal tab. Only when the session takes input, nothing of
+    /// yours is queued for it or on its way, and you've submitted nothing since
+    /// `revision` (yours carries the conversation on: a cancellation then);
+    /// your draft and queue are left alone. `precheck` runs once the tab is
+    /// found, `proceed` right before typing.
+    func sendNow(_ text: String, to s: Session, note: String, revision: Int,
+                 precheck: @escaping @MainActor (_ tty: String) async -> Error?,
+                 proceed: @escaping @MainActor () -> Bool) async -> Result<Void, Error> {
+        let key = s.outboxKey
+        guard submissions[key, default: 0] == revision else { return .failure(CancellationError()) }
+        guard s.acceptsInput, queued[key] == nil, !sending.contains(key) else {
+            return .failure(Runner.TerminalSendError("它現在不在等輸入。", retryLater: true))
+        }
+        guard case .local(let p)? = router(s) else { return .failure(Runner.TerminalSendError("沒辦法送到這個 session。")) }
+        sending.insert(key)
+        let r = await Runner.sendToTerminal(sessionId: s.sessionId, pid: s.pid, profile: p, text: text, unattended: true,
+                                            precheck: precheck,
+                                            proceed: { [weak self] in
+                                                guard let self else { return false }
+                                                return self.submissions[key, default: 0] == revision && self.queued[key] == nil && proceed()
+                                            })
+        sending.remove(key)
+        if case .success = r {
+            notes[key] = Note(text: note, ok: true)
+            sentCount[key, default: 0] += 1
+        }
+        return r
     }
 
     /// Takes a queued message back (into the unsent banner, from where it can go back into the box).

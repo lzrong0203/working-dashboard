@@ -9,11 +9,17 @@ import Foundation
 /// transcript received it as one message.
 @MainActor
 enum SelfTest {
-    static var requested: Bool { Launch.args.contains("--selftest") || Launch.args.contains("--selftest-terminal") }
+    static var requested: Bool {
+        ["--selftest", "--selftest-terminal", "--selftest-cutoff", "--selftest-box", "--selftest-wake"].contains { Launch.args.contains($0) }
+    }
 
     static func run() {
         Task { @MainActor in
-            let code = Launch.args.contains("--selftest-terminal") ? await checkTerminal() : await check()
+            let code: Int32
+            if Launch.args.contains("--selftest-cutoff") || Launch.args.contains("--selftest-box") { code = checkCutoff() }
+            else if Launch.args.contains("--selftest-wake") { code = await checkWake() }
+            else if Launch.args.contains("--selftest-terminal") { code = await checkTerminal() }
+            else { code = await check() }
             print(code == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED")
             exit(code)
         }
@@ -60,6 +66,81 @@ enum SelfTest {
         print("after deny: file created=\(created); last reply: \(chat.items.last { $0.kind == .assistant }?.text.prefix(80) ?? "")")
         chat.close()
         return created ? 1 : 0
+    }
+
+    /// `--selftest-cutoff <transcript.jsonl> [--since <ISO time>] [--expect cut|ok|unsure]`:
+    /// the 醒來接續 rule on one file. `--selftest-box <screen.txt> [--expect empty|text|none]`:
+    /// how an input box on a saved screen reads.
+    private static func checkCutoff() -> Int32 {
+        if let path = Launch.value("--selftest-box") {
+            guard let screen = try? String(contentsOfFile: path, encoding: .utf8) else { print("unreadable"); return 2 }
+            let r = WakeResume.inputBoxEmpty(screen)
+            let got = r.map { $0 ? "empty" : "text" } ?? "none"
+            print("input box: \(got)")
+            return Launch.value("--expect").map { $0 == got ? 0 : 1 } ?? 0
+        }
+        guard let path = Launch.value("--selftest-cutoff") else { print("usage: --selftest-cutoff <file> [--since <iso>] [--expect cut|ok|unsure]"); return 2 }
+        let since = Launch.value("--since").flatMap(Transcript.isoDate) ?? .distantPast
+        let end = Transcript.end(URL(fileURLWithPath: path))
+        if end == .unsure {
+            print("can't tell (unreadable or being written)")
+            return Launch.value("--expect") == "unsure" ? 0 : 1
+        }
+        var cut: Transcript.CutOff?
+        if case .cutOff(let c) = end, c.at >= since { cut = c }
+        print(cut.map { "cut off (\($0.bySleep ? "sleep" : "network")): \($0.text.prefix(100))" } ?? "not cut off")
+        guard let want = Launch.value("--expect") else { return 0 }
+        return (want == "cut") == (cut != nil) ? 0 : 1
+    }
+
+    /// `--selftest-wake <sessionId>`: the 醒來接續 path for one live terminal
+    /// session, as after a wake: if its transcript ends on a sleep or network
+    /// error, type the message and expect it as a new main-thread user line.
+    private static func checkWake() async -> Int32 {
+        guard let sid = Launch.value("--selftest-wake") else { print("usage: --selftest-wake <sessionId>"); return 2 }
+        guard let wd = Runner.toolchain.wd else { print("wd not found"); return 1 }
+        let r = await Runner.run(wd, ["sessions", "--json"], env: Runner.baseEnv(path: Runner.toolchain.path), timeout: 30)
+        let dec = JSONDecoder()
+        dec.keyDecodingStrategy = .convertFromSnakeCase
+        guard r.ok, let state = try? dec.decode(LocalState.self, from: Data(r.out.utf8)),
+              let s = state.sessions.first(where: { $0.sessionId == sid }), let p = state.profile(s.profile) else {
+            print("session not found: \(sid)"); return 1
+        }
+        guard let url = Transcript.onlyFile(configDir: p.configDir, sessionId: sid) else { print("no single transcript"); return 1 }
+        guard let cut = Transcript.cutOff(url) else { print("not cut off: nothing to do"); return 1 }
+        print("cut off (\(cut.bySleep ? "sleep" : "network")): \(cut.text.prefix(100))")
+        let text = WakeResume.message(cut)
+        // only what's written after this point, to this same file, counts
+        guard let base = Transcript.fingerprint(url) else { print("can't read the transcript"); return 1 }
+        let outbox = TerminalOutbox.shared
+        outbox.router = { _ in .local(p) }
+        let store = Store()
+        store.state = state
+        let outcome = await WakeResume.shared.selfTestResume(s, store: store, url: url, cut: cut, configDir: p.configDir)
+        print("resume: \(outcome)")
+        guard outcome == "resumed" else { return 1 }
+        func arrived() -> Bool {
+            guard let now = Transcript.fingerprint(url), now.dev == base.dev, now.ino == base.ino, now.size >= base.size,
+                  let h = try? FileHandle(forReadingFrom: url) else { return false }
+            defer { try? h.close() }
+            guard (try? h.seek(toOffset: UInt64(base.size))) != nil, let data = try? h.readToEnd() else { return false }
+            return data.split(separator: 0x0A).contains { line in
+                guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                      obj["type"] as? String == "user", (obj["isSidechain"] as? NSNumber)?.boolValue != true,
+                      let msg = obj["message"] as? [String: Any] else { return false }
+                if let c = msg["content"] as? String { return c == text }
+                return (msg["content"] as? [[String: Any]])?.contains { $0["text"] as? String == text } ?? false
+            }
+        }
+        let end = Date().addingTimeInterval(60)
+        while Date() < end {
+            if arrived() {
+                print("message arrived as one new user line; cut off now: \(Transcript.cutOff(url) != nil)")
+                return 0
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        print("message not found in transcript"); return 1
     }
 
     private static func checkTerminal() async -> Int32 {

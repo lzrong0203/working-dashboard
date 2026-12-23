@@ -39,6 +39,10 @@ final class Store: ObservableObject {
     @Published var notifyOnWaiting: Bool = UserDefaults.standard.object(forKey: "notifyOnWaiting") as? Bool ?? true {
         didSet { UserDefaults.standard.set(notifyOnWaiting, forKey: "notifyOnWaiting") }
     }
+    /// 醒來接續 (see WakeResume)
+    @Published var resumeAfterWake: Bool = UserDefaults.standard.object(forKey: WakeResume.enabledKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(resumeAfterWake, forKey: WakeResume.enabledKey); WakeResume.shared.setEnabled(resumeAfterWake) }
+    }
 
     let demo = Launch.demo
     private let watcher = Watcher()
@@ -201,6 +205,7 @@ final class Store: ObservableObject {
         watcher.onState = { [weak self] st in self?.apply(st) }
         watcher.onError = { [weak self] e in self?.error = e }
         watcher.start()
+        WakeResume.shared.start(store: self)
         // every 15 s while a window is open, once a minute otherwise (each read
         // goes through the hub's ssh tunnel)
         remoteTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in

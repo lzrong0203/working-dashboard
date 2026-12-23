@@ -283,8 +283,14 @@ enum Runner {
     /// to the shell. The checks run right before typing, after Terminal access
     /// (whose first-use macOS dialog can take a while) is settled. `proceed`, if
     /// given, is asked last, right before typing: false stops it there (the
-    /// caller was cancelled meanwhile).
-    static func sendToTerminal(sessionId: String, pid: Int, profile: ProfileInfo, text: String,
+    /// caller was cancelled meanwhile). `unattended` (the app's own messages):
+    /// also not while that tab is where your keys go -- the selected tab of
+    /// Terminal's front window with Terminal in front -- since you may be typing
+    /// there; it's a retry-later refusal. `precheck`, if given, runs once the
+    /// tab is found and before the session's own checks (so slower checks don't
+    /// widen the gap between those and typing); an error it returns stops it.
+    static func sendToTerminal(sessionId: String, pid: Int, profile: ProfileInfo, text: String, unattended: Bool = false,
+                               precheck: (@MainActor (_ tty: String) async -> Error?)? = nil,
                                proceed: (@MainActor () -> Bool)? = nil) async -> Result<Void, Error> {
         let payload = terminalPayload(text)
         guard !payload.isEmpty else { return .failure(SBError("沒有要送的內容。")) }
@@ -295,11 +301,16 @@ enum Runner {
         // 1. find the tab (this is where macOS asks for Terminal access the first time)
         let find = await run("/usr/bin/osascript", ["-e", terminalScript(send: false), "/dev/\(tty)"], env: env, timeout: 120)
         if !(find.ok && find.out.contains("ok")) { return .failure(terminalError(find, tty: tty)) }
+        if let precheck, let why = await precheck(tty) { return .failure(why) }
         // 2. the session itself, now: same process, idle, and owning the terminal's foreground
         if let why = await terminalNotReady(sessionId: sessionId, pid: pid, profile: profile) { return .failure(why) }
         if let proceed, !(await proceed()) { return .failure(CancellationError()) }
         // 3. type it
-        let r = await run("/usr/bin/osascript", ["-e", terminalScript(send: true), "/dev/\(tty)", payload], env: env, timeout: 10)
+        let r = await run("/usr/bin/osascript", ["-e", terminalScript(send: true), "/dev/\(tty)", payload] + (unattended ? ["unattended"] : []),
+                          env: env, timeout: 10)
+        if unattended, r.out.contains("focused") {
+            return .failure(TerminalSendError("你正在那個 Terminal 分頁上，先不替你打。", retryLater: true))
+        }
         guard r.ok && r.out.contains("ok") else { return .failure(terminalError(r, tty: tty)) }
         Log.write("sent to terminal session=\(sessionId) chars=\(payload.count)")
         return .success(())
@@ -416,14 +427,21 @@ enum Runner {
     }
 
     private static func terminalScript(send: Bool) -> String {
+        // with a third argument ("unattended"): not into the tab your keys go to
+        let typing = !send ? "" : """
+                  if (count of argv) > 2 and frontmost then
+                    if tty of selected tab of window 1 is target then return "focused"
+                  end if
+                  do script (item 2 of argv) in t
         """
+        return """
         on run argv
           set target to item 1 of argv
           tell application "Terminal"
             repeat with w in windows
               repeat with t in tabs of w
                 if tty of t is target then
-                  \(send ? "do script (item 2 of argv) in t" : "")
+        \(typing)
                   return "ok"
                 end if
               end repeat
@@ -432,6 +450,40 @@ enum Runner {
           return "missing"
         end run
         """
+    }
+
+    /// The status Claude Code reports for that process right now, from its own
+    /// sessions/<pid>.json, if it still runs that conversation (nil otherwise).
+    static func liveStatus(sessionId: String, pid: Int, configDir: String) -> String? {
+        let file = URL(fileURLWithPath: (configDir as NSString).expandingTildeInPath)
+            .appendingPathComponent("sessions").appendingPathComponent("\(pid).json")
+        guard let data = try? Data(contentsOf: file),
+              let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              info["sessionId"] as? String == sessionId else { return nil }
+        return info["status"] as? String ?? ""
+    }
+
+    /// The text a Terminal tab shows now (`ttys015` or `/dev/ttys015`), nil if
+    /// it can't be read. By index: `contents of` a loop variable gives back the
+    /// reference, not the text.
+    static func visibleText(tty: String) async -> String? {
+        let target = tty.hasPrefix("/dev/") ? tty : "/dev/\(tty)"
+        let script = """
+        on run argv
+          set target to item 1 of argv
+          tell application "Terminal"
+            repeat with wi from 1 to count of windows
+              repeat with ti from 1 to count of tabs of window wi
+                if tty of tab ti of window wi is target then return "ok:" & (contents of tab ti of window wi)
+              end repeat
+            end repeat
+          end tell
+          return "missing"
+        end run
+        """
+        let r = await run("/usr/bin/osascript", ["-e", script, target], env: baseEnv(path: toolchain.path), timeout: 10)
+        guard r.ok, r.out.hasPrefix("ok:") else { return nil }
+        return String(r.out.dropFirst(3))
     }
 
     private static func terminalError(_ r: RunResult, tty: String) -> Error {
@@ -579,6 +631,8 @@ enum Log {
             }
         }
     }
+
+    static func stamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
 
     static func outcome<T>(_ r: Result<T, Error>) -> String {
         switch r {

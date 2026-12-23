@@ -174,6 +174,7 @@ struct SettingsMenu: View {
     var body: some View {
         Menu {
             Toggle("有人等你時通知", isOn: $store.notifyOnWaiting)
+            Toggle("電腦醒來後，自動接續斷在半路的 session", isOn: $store.resumeAfterWake)
             Toggle("登入時開啟總機", isOn: Binding(get: { store.launchAtLogin }, set: { store.launchAtLogin = $0 }))
             Toggle("打開總機時顯示主視窗", isOn: $store.openMainAtLaunch)
             Divider()

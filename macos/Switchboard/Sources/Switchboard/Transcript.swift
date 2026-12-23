@@ -99,6 +99,127 @@ enum Transcript {
         return type == "user" || type == "assistant" ? false : nil
     }
 
+    /// What Claude Code writes when a turn dies because the Mac slept or the
+    /// network went away (its "API Error: ..." texts, 2.1.3xx). Errors with an
+    /// HTTP status (400s, 429, 5xx) or about limits and safeguards are not a
+    /// sleep's doing, whatever else they mention.
+    static let sleepOrNetworkErrors = [
+        "went to sleep mid-response", "Can't reach the API server", "Connection dropped", "Connection refused",
+        "Connection error", "The response stopped arriving", "No response from API",
+        "ENOTFOUND", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH",
+        "fetch failed", "socket hang up",
+    ]
+
+    static func isSleepOrNetworkError(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard t.hasPrefix("API Error:") else { return false }
+        if t.range(of: #"^API Error:\s*(HTTP\s*)?[1-5][0-9]{2}\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return false }
+        return sleepOrNetworkErrors.contains { t.contains($0) }
+    }
+
+    /// A conversation's last message when it is an API error of the sleep or
+    /// network kind (see `cutOff`). `uuid` names that exact line (never empty).
+    struct CutOff: Equatable {
+        let uuid: String
+        let text: String
+        let at: Date
+        var bySleep: Bool { text.contains("went to sleep") }
+    }
+
+    /// Where a conversation stands at its end: cut off (its last message is an
+    /// API error of the sleep or network kind, with nothing after it), went on
+    /// (anything else is last: a reply, a tool result, a message from you, a
+    /// notification or another session), or can't be told right now (the file
+    /// is being appended to or changed while it was read, or a candidate line
+    /// can't be parsed) -- look again later.
+    enum End: Equatable { case cutOff(CutOff), wentOn, unsure }
+
+    /// The conversation's end (see `End`). Subagent lines don't count. Reads
+    /// the file's end (usually the last 256 KB): call it off the main thread,
+    /// or on it only for one file.
+    static func end(_ url: URL) -> End {
+        let windows: [UInt64] = [256 * 1024, 8 * 1024 * 1024]
+        for window in windows {
+            switch lastMessage(url, window: window) {
+            case .unsure: return .unsure
+            case .noMessage(let wholeFile): if wholeFile { return .wentOn }  // else: look further back
+            case .message(let obj):
+                guard obj["type"] as? String == "assistant", (obj["isApiErrorMessage"] as? NSNumber)?.boolValue == true,
+                      let uuid = obj["uuid"] as? String, !uuid.isEmpty,
+                      let ts = obj["timestamp"] as? String, let t = isoDate(ts) else { return .wentOn }
+                let msg = obj["message"] as? [String: Any]
+                var text = msg?["content"] as? String ?? ""
+                if let parts = msg?["content"] as? [[String: Any]] {
+                    text = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }.joined(separator: " ")
+                }
+                return isSleepOrNetworkError(text) ? .cutOff(CutOff(uuid: uuid, text: text, at: t)) : .wentOn
+            }
+        }
+        return .unsure
+    }
+
+    /// The cut-off line, if `end` says it was cut off.
+    static func cutOff(_ url: URL) -> CutOff? {
+        if case .cutOff(let c) = end(url) { return c }
+        return nil
+    }
+
+    /// The file as it is now (device, inode, size): a change means something was written.
+    struct Fingerprint: Equatable { let dev: Int64; let ino: UInt64; let size: Int64 }
+    static func fingerprint(_ url: URL) -> Fingerprint? {
+        var st = stat()
+        guard stat(url.path, &st) == 0 else { return nil }
+        return Fingerprint(dev: Int64(st.st_dev), ino: UInt64(st.st_ino), size: Int64(st.st_size))
+    }
+
+    private enum LastMessage { case message([String: Any]), noMessage(wholeFile: Bool), unsure }
+
+    /// The newest main-thread user or assistant line within the file's last
+    /// `window` bytes. `unsure` when the file is being appended to, changed
+    /// before the answer was settled, or a candidate line doesn't parse.
+    private static func lastMessage(_ url: URL, window: UInt64) -> LastMessage {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return .unsure }
+        defer { try? h.close() }
+        var before = stat()
+        guard fstat(h.fileDescriptor, &before) == 0 else { return .unsure }
+        let size = UInt64(before.st_size)
+        let start = size > window ? size - window : 0
+        guard (try? h.seek(toOffset: start)) != nil,
+              let data = try? h.read(upToCount: Int(size - start)) ?? Data(), UInt64(data.count) == size - start else { return .unsure }
+        let answer = newestMessage(in: data, partialFirst: start > 0)
+        // the same file, the same length, now that the answer is settled: nothing was added meanwhile
+        var after = stat()
+        guard stat(url.path, &after) == 0, after.st_ino == before.st_ino, after.st_dev == before.st_dev,
+              UInt64(after.st_size) == size else { return .unsure }
+        if case .noMessage = answer { return .noMessage(wholeFile: start == 0) }
+        return answer
+    }
+
+    private static func newestMessage(in data: Data, partialFirst: Bool) -> LastMessage {
+        var lines = data.split(separator: 0x0A, omittingEmptySubsequences: false)
+        guard let last = lines.popLast() else { return .noMessage(wholeFile: false) }
+        if last.contains(where: { $0 != 0x20 && $0 != 0x09 && $0 != 0x0D }) { return .unsure }  // being appended
+        if partialFirst, !lines.isEmpty { lines.removeFirst() }  // the window's partial first line
+        for line in lines.reversed() {
+            let d = Data(line)
+            guard messageTags.contains(where: { d.range(of: $0) != nil }) else { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return .unsure }
+            if let side = obj["isSidechain"] as? NSNumber, side.boolValue { continue }
+            let type = obj["type"] as? String
+            if type == "user" || type == "assistant" { return .message(obj) }
+        }
+        return .noMessage(wholeFile: false)
+    }
+
+    /// A transcript timestamp ("2026-12-22T09:26:38.123Z"), with or without fractions.
+    static func isoDate(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime]
+        return f.date(from: s)
+    }
+
     /// Every message line has one of these as a value (its type and its role),
     /// however the JSON is spaced; `parse` checks the real type.
     private static let messageTags = [Data("\"user\"".utf8), Data("\"assistant\"".utf8)]

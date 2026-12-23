@@ -76,6 +76,8 @@ struct Session: Decodable, Identifiable, Hashable {
     var status: String
     var statusDetail: String
     var statusSince: Int64
+    /// when this process started (ms since 1970; 0 if unknown)
+    var startedAt: Int64 = 0
     var cwd: String
     var bridgeSessionId: String
     var aiTitle: String
@@ -93,7 +95,7 @@ struct Session: Decodable, Identifiable, Hashable {
     var id: String { key }
 
     enum CodingKeys: String, CodingKey {
-        case key, host, profile, realm, pid, sessionId, name, kind, status, statusDetail, statusSince, cwd,
+        case key, host, profile, realm, pid, sessionId, name, kind, status, statusDetail, statusSince, startedAt, cwd,
              bridgeSessionId, aiTitle, awaySummary, awaySummaryAt, lastReply, lastReplyAt, lastPrompt, transcript, sourceAgeS, tmux
     }
 
@@ -138,6 +140,7 @@ struct Session: Decodable, Identifiable, Hashable {
         status = try s(.status)
         statusDetail = try s(.statusDetail)
         statusSince = try n(.statusSince)
+        startedAt = try n(.startedAt)
         cwd = try s(.cwd)
         bridgeSessionId = try s(.bridgeSessionId)
         aiTitle = try s(.aiTitle)
